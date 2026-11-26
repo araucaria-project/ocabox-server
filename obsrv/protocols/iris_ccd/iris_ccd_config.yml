@@ -66,9 +66,11 @@ camera:
     hasshutter: false
 
 filterwheel:
-  first_slot: 1              # zakres numerów filtrów w iriscom (filter.c: FIRST_FILTER..LAST_FILTER)
+#  first_slot: 1  # zakres numerów filtrów w iriscom (filter.c: FIRST_FILTER..LAST_FILTER)
+  first_slot: 0
   last_slot: 8
-  unknown_position: -1       # position, gdy serwer nie zna pozycji koła (po starcie serwera, w ruchu, po rehome)
+  unknown_position: 0       # position, gdy serwer nie zna pozycji koła (po starcie serwera, w ruchu, po rehome)
+#  unknown_position: -1       # position, gdy serwer nie zna pozycji koła (po starcie serwera, w ruchu, po rehome)
   skip_same_position: true   # iriscom przy ruchu na bieżący filtr robi pełny obrót (~34 s), serwer go pomija
   rehome_enabled: false      # rehome jest zawodny (czujnik Halla zwraca same zera), dlatego wyłączony
   default_focus_offset: 0    # focusoffsets dla slotów bez wpisu w focus_offsets komponentu (i dla indeksu 0)
