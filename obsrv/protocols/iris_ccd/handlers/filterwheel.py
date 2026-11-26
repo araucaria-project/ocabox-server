@@ -1,7 +1,7 @@
 """Handlers of the filter wheel: filters and focus offsets from the configuration of the component, the position
 (kept by TIC, iriscom reports nothing), moves and rehome. A move is a long operation of the session."""
 import logging
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 
 from obcom.data_colection.address import AddressError
 from obcom.data_colection.coded_error import TreeStructureError
@@ -16,37 +16,71 @@ logger = logging.getLogger('iris_ccd_connector')     # one logger for the whole 
 class FilterWheelHandlers(HandlerBase):
     """Mixin of :class:`IrisCcdConnector`: handlers of the ``filterwheel`` component."""
 
-    def _filters(self, component) -> Dict[str, int]:
+    def _filter_table(self, component) -> Dict[str, Tuple[int, Any]]:
+        """``filters`` of the component as ``{name: (slot, focus_offset)}``, ``focus_offset`` not checked here
+        (``None`` when not given). Two formats of ``filters`` are accepted:
+
+        * a mapping of filter names to iriscom slots: ``{J: 8, H: 7, K: 5}``;
+        * a list of filters, the format of the observatory configuration:
+          ``[{name: J, position: 8, focus_offset: 0, description: ..., style: ..., modifier: ...}, ...]``;
+          ``name`` and ``position`` (the iriscom slot) are required, ``focus_offset`` is optional, the other keys
+          are not used by the connector.
+        """
         filters = self._option(component, 'filters')
-        if not isinstance(filters, dict) or not filters:
-            raise IrisConfigError(f"{component.sys_id}: 'filters' must map filter names to slot numbers")
+        if isinstance(filters, dict) and filters:
+            entries = [(name, slot, None) for name, slot in filters.items()]
+        elif isinstance(filters, (list, tuple)) and filters:
+            entries = []
+            for i, item in enumerate(filters):
+                if not isinstance(item, dict) or 'name' not in item or 'position' not in item:
+                    raise IrisConfigError(f"{component.sys_id}: filters[{i}] must have 'name' and 'position', "
+                                          f"got {item!r}")
+                entries.append((item['name'], item['position'], item.get('focus_offset')))
+        else:
+            raise IrisConfigError(f"{component.sys_id}: 'filters' must map filter names to slot numbers "
+                                  f"or list filters with 'name' and 'position'")
         out = {}
-        for name, slot in filters.items():
+        for name, slot, offset in entries:
+            if name is None or str(name) == '':
+                raise IrisConfigError(f"{component.sys_id}: a filter without a name (slot {slot!r})")
             if isinstance(slot, bool) or not isinstance(slot, int) or \
                     not self.settings.first_slot <= slot <= self.settings.last_slot:
                 raise IrisConfigError(f"{component.sys_id}: filter {name!r} has slot {slot!r}, expected an integer "
                                       f"{self.settings.first_slot}..{self.settings.last_slot}")
-            out[str(name)] = slot
+            if str(name) in out:
+                raise IrisConfigError(f"{component.sys_id}: filter {name!r} is configured more than once")
+            out[str(name)] = (slot, offset)
         return out
+
+    def _filters(self, component) -> Dict[str, int]:
+        return {name: slot for name, (slot, _) in self._filter_table(component).items()}
 
     async def _get_names(self, component, data) -> Dict[str, int]:
         return self._filters(component)
 
     async def _get_focusoffsets(self, component, data) -> list:
-        """Focus offsets indexed like ``position``, i.e. by the iriscom slot number: index 0 (no slot in iriscom)
-        and slots without an entry in ``focus_offsets`` get ``default_focus_offset`` of the protocol settings."""
-        filters = self._filters(component)
+        """Focus offsets indexed like ``position``, i.e. by the iriscom slot number. A slot gets ``focus_offset``
+        of its filter (list format of ``filters``), replaced by the entry of the filter in ``focus_offsets`` of the
+        component when there is one; other slots get ``default_focus_offset`` of the protocol settings."""
+        table = self._filter_table(component)
         configured = component.get_option_recursive('focus_offsets') or {}
         if not isinstance(configured, dict):
             raise IrisConfigError(f"{component.sys_id}: 'focus_offsets' must map filter names to offsets")
         offsets = [self.settings.default_focus_offset] * (self.settings.last_slot + 1)
+        for name, (slot, offset) in table.items():
+            if offset is None:
+                continue
+            if isinstance(offset, bool) or not isinstance(offset, int):
+                raise IrisConfigError(f"{component.sys_id}: focus_offset of filter {name!r} must be an integer, "
+                                      f"got {offset!r}")
+            offsets[slot] = offset
         for name, offset in configured.items():
-            if str(name) not in filters:
+            if str(name) not in table:
                 raise IrisConfigError(f"{component.sys_id}: focus offset for {name!r}, which is not in 'filters'")
             if isinstance(offset, bool) or not isinstance(offset, int):
                 raise IrisConfigError(f"{component.sys_id}: focus offset of {name!r} must be an integer, "
                                       f"got {offset!r}")
-            offsets[filters[str(name)]] = offset
+            offsets[table[str(name)][0]] = offset
         return offsets
 
     async def _get_position(self, component, data) -> int:
