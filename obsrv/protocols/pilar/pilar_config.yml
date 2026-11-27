@@ -147,10 +147,13 @@ procedures:
     attempts: 3                # tyle razy ruch jest wysyłany, gdy slew montażu go przerywa
 
   motor_status:                # motorstatus: zasilanie osi montażu (OpenTSI POWER_STATE); Pilar nie ma MOTOR.STATUS
-    axes:                      # nazwa w odpowiedzi: zmienna TPL2
+                               # napis 'true' tylko, gdy każda oś z `axes` ma POWER_STATE = on_value; każdy inny
+                               # stan (off, almost on, emergency off, brak wartości...) to 'false'; brak Pilara: błąd
+    axes:                      # nazwa osi (w logu): zmienna TPL2
       AZ: POSITION.INSTRUMENTAL.AZ.POWER_STATE
       ZD: POSITION.INSTRUMENTAL.ZD.POWER_STATE
-    states:                    # wartość POWER_STATE: opis (zmierzone na włączonym teleskopie: 1.0)
+    on_value: 1                # POWER_STATE włączonej osi
+    states:                    # wartość POWER_STATE: opis do logu (zmierzone na włączonym teleskopie: 1.0)
       -1: emergency off
       0: 'off'
       0.5: almost on

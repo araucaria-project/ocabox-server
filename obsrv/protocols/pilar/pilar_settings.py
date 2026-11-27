@@ -213,6 +213,7 @@ class PilarSettings:
             raise PilarConfigError("pilar_config.procedures.motor_status.axes: at least one axis")
         for key in axes.data:
             axes.str(key)
+        self.motor_status.num('on_value')
         self.motor_status.section('states')
 
     @staticmethod

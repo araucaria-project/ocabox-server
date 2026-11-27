@@ -7,6 +7,7 @@ target.
 """
 import asyncio
 import logging
+import math
 import time
 from typing import Optional
 
@@ -57,20 +58,29 @@ class MountProcedures(ProcedureBase):
         return ready == s.off_value
 
     async def _get_motor_status(self, component, data) -> str:
-        """Power of the mount axes (OpenTSI POWER_STATE), e.g. 'AZ on, ZD on'."""
+        """Power of the mount axes (OpenTSI POWER_STATE), the string ``'true'`` or ``'false'``: ``'true'`` only
+        when every axis (AZ and ZD) is on (``on_value``). Any other state Pilar reports - off, almost on, emergency
+        off, a special value instead of a number - gives ``'false'``. An error of reading Pilar (e.g. Pilar not
+        reachable) stays an error."""
         link = self._link(component)
         p = self.settings.motor_status
+        on_value = p.num('on_value')
         states = p.section('states').data
         parts = []
+        all_on = True
         for axis, var in p.section('axes').data.items():
             item = await link.read(var)
-            if not item.ok:
-                parts.append(f'{axis} {item.special}')
+            value = item.value if item.ok else None
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                parts.append(f'{axis} {item.special if not item.ok else repr(value)}')
+                all_on = False
                 continue
-            value = link.number(item, var)
             name = next((text for state, text in states.items() if abs(float(state) - value) < 1e-6), None)
             parts.append(f'{axis} {name if name is not None else f"{value:g}"}')
-        return ', '.join(parts)
+            if abs(value - on_value) >= 1e-6:
+                all_on = False
+        logger.debug(f"Pilar ({link.address}): motor status {', '.join(parts)} -> {all_on}")
+        return 'true' if all_on else 'false'
 
     def _check_mount_free(self, link: PilarLink) -> None:
         op = link.operation_active('mount')
