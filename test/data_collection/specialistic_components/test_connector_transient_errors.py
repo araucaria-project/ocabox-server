@@ -16,7 +16,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
-from obcom.data_colection.coded_error import TreeOtherError
+from obcom.data_colection.coded_error import TreeOtherError, TreeStructureError
 from obcom.data_colection.response_error import ResponseError
 from obsrv.protocols.alpaca.alpaca_connector import AlpacaConnector
 from obsrv.protocols.alpaca.alpaca_exceptions import AlpacaError
@@ -127,13 +127,47 @@ class AlpacaDeviceErrorTest(unittest.TestCase):
     ``TreeOtherError(4009, NORMAL)`` carrying the driver's ``error_number`` in
     ``device_errno`` — distinct from device-busy (4008) and from a TIC-internal
     value-build failure (2002). ``raise_tree_exeption`` re-raises the mapped
-    coded error; it uses no connector state, so a bare instance suffices."""
+    coded error and logs the failure once per request."""
 
     @staticmethod
     def _connector() -> AlpacaConnector:
-        c = AlpacaConnector.__new__(AlpacaConnector)
-        c._http_session = None  # quiet __del__/is_session_closed on GC of the bare instance
-        return c
+        return AlpacaConnector()  # no request is sent: the HTTP session is created lazily on the first one
+
+    def test_not_implemented_errnos_raise_3002_critical(self):
+        """ASCOM NotImplemented (0x400, a CommandBool the driver lacks) and ActionNotImplemented (0x40C, an
+        unknown vendor Action) are the driver's permanent answer: 3002 CRITICAL, so polling clients stop."""
+        for errno, verb in ((0x400, 'DomeFansRunning'), (0x40C, 'fansstatus')):
+            with self.subTest(errno=errno), self.assertRaises(TreeStructureError) as ctx:
+                self._connector().raise_tree_exeption(
+                    AlpacaError(errno, "Not Implemented"), address="http://tcu:11116/api/v1/dome/0/x", verb=verb)
+            self.assertEqual(ctx.exception.code, 3002)
+            self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_CRITICAL)
+            self.assertEqual(ctx.exception.kwargs.get('device_errno'), errno)
+            self.assertIn(verb, ctx.exception.message)
+
+    def test_not_implemented_logged_once_per_verb(self):
+        """One WARNING per request (URL and verb) for the life of the connector; another verb on the same
+        URL (all Actions share /action) is reported on its own."""
+        connector, url = self._connector(), "http://tcu:11116/api/v1/focuser/0/action"
+        with self.assertLogs('alpaca_connector', level='DEBUG') as logs:
+            for verb in ('fansstatus', 'fansstatus', 'fansstatus', 'otheraction'):
+                with self.assertRaises(TreeStructureError):
+                    connector.raise_tree_exeption(AlpacaError(0x40C, "Not Implemented"), address=url, verb=verb)
+        warnings = [r.getMessage() for r in logs.records if r.levelname == 'WARNING']
+        self.assertEqual(len(warnings), 2)
+        self.assertIn(f"{url} fansstatus", warnings[0])
+        self.assertIn(f"{url} otheraction", warnings[1])
+
+    def test_repeated_failure_logged_once_per_window(self):
+        """A request failing on every poll: the first failure is a WARNING, the repeats within the burst
+        window are DEBUG (BurstLog sums them up when the window closes)."""
+        connector, url = self._connector(), "http://tcu:11111/api/v1/dome/0/azimuth"
+        with self.assertLogs('alpaca_connector', level='DEBUG') as logs:
+            for _ in range(5):
+                with self.assertRaises(TreeOtherError):
+                    connector.raise_tree_exeption(AlpacaError(1035, "Dome is not ready"), address=url)
+        levels = [r.levelname for r in logs.records]
+        self.assertEqual(levels, ['WARNING'] + ['DEBUG'] * 4)
 
     def test_numeric_error_raises_4009_with_device_errno(self):
         err = AlpacaError(1035, "Telescope is not ready, please clear Error")

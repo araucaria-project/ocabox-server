@@ -3,6 +3,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.13.0]
+### Changed
+- ALPACA: a driver's `NotImplemented` (0x400, e.g. a `CommandBool` it lacks) and `ActionNotImplemented` (0x40C, an
+  unknown vendor `Action`) answer `3002 CRITICAL` (with `device_errno`) instead of `4009 NORMAL`: they are the
+  driver's permanent answer, so polling clients stop instead of retrying forever (wg25: TOI's mirror and dome fan
+  subscriptions, an ERROR and a WARNING every 12 s). Logged as one WARNING per request (URL and `Action` /
+  `Command`, which share one URL per device) for the life of the server.
+- ALPACA: every failed request is logged once, in `raise_tree_exeption` (before: an ERROR in the response check
+  and a WARNING in the mapping, for each failure), and as a burst per request (serverish `BurstLog`, 600 s window):
+  a request failing on every poll writes one line in full, then one summary per window; the repeats go to DEBUG.
+- Requires serverish >= 2.3.2 (`BurstLog`).
+
 ## [2.12.0]
 ### Added
 - NATS service driver: silence is verified, not assumed. A service TIC does not hear (no heartbeat and no status
