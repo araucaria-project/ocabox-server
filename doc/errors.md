@@ -58,7 +58,7 @@ Examples:
 |----------------------------------------------------------------------|--------------|---------------------------------------------------------------------------|
 | Single missed poll inside a connector's self-heal window             | `TEMPORARY`  | Connector self-heals; cycle-query retries silently within one cycle.      |
 | TCP `ECONNREFUSED` against an instrument (Pilar/IRIS-CCD)            | `NORMAL`     | Sustained device-offline state; SERVICE preset retries with throttled logging until the device returns. |
-| ALPACA driver returns `0x40C NotImplemented`                         | `NORMAL`     | External, may change if hardware/driver is reconfigured. (Legacy choice.) |
+| ALPACA driver returns `0x400 NotImplemented` / `0x40C ActionNotImplemented` (`3002`) | `CRITICAL` | The driver's permanent answer; only a different driver (a device-side configuration change) changes it. |
 | Subcontractor catch-all (`3003`)                                     | `NORMAL`     | Cause unknown, permanence unproven.                                       |
 | Solver sub-task failed / provider did not answer (`4001/4002`)       | `NORMAL`     | Transport; retry with backoff.                                            |
 | Counter / T2 verdict (`2003`)                                        | `≤ NORMAL`   | Inherits the episode's severity capped at NORMAL.                         |
@@ -132,7 +132,7 @@ All connectors live under `obsrv/protocols/`. They inherit a base `Connector` wi
 
 | Connector | File                                          | Behaviour on unknown method                                                  |
 |-----------|-----------------------------------------------|------------------------------------------------------------------------------|
-| ALPACA    | `obsrv/protocols/alpaca/alpaca_connector.py`  | ALPACA driver returns `0x40C NotImplemented` → wrapped as `TreeValueError(2002, NORMAL)`. Acceptable: external state, retryable in principle. |
+| ALPACA    | `obsrv/protocols/alpaca/alpaca_connector.py`  | ALPACA driver returns `0x400 NotImplemented` or `0x40C ActionNotImplemented` → `TreeStructureError(3002, CRITICAL)` with `device_errno`; one WARNING per request (URL + Action/Command) for the life of the server. |
 | Pilar     | `obsrv/protocols/pilar/pilar_connector.py`    | `KeyError` on command-map lookup → `TreeStructureError(3002, CRITICAL)`.     |
 | IRIS-CCD  | `obsrv/protocols/iris_ccd/iris_ccd_connector.py` | Same: `KeyError` → `TreeStructureError(3002, CRITICAL)`. Malformed entries (missing `command` key) also `3002 CRITICAL`. |
 
