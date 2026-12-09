@@ -1,294 +1,218 @@
+"""IRIS-CCD connector: the IRIS camera and its filter wheel, both served by one ``iriscom`` process over UDP.
+
+How iriscom talks (iriscom.c, version 3.5 AF4.43, verified against the instrument):
+
+* a request is one UDP datagram of exactly ``packet_size`` bytes: the command text padded with NUL bytes;
+  a datagram of any other length is dropped without an answer;
+* the reply is one datagram of the same size: ``"<UTC time> <echo of the command>\\n<status> <message>"``,
+  where the status is ``OKAY`` or ``E<code>`` (100 syntax, 201 file, 202 xfer, 300 hardware, 301 filter);
+* iriscom serves one command at a time. While ``go`` (exposure) or ``filter`` (wheel move) runs, nothing else
+  is answered; such a command waits in the socket until the running one ends;
+* there is no status command: the state of the camera and the position of the filter wheel are known to TIC
+  only from the commands TIC itself sent.
+
+The connector forwards a client's command to iriscom, waits for the reply and returns it (the same model as the
+ALPACA connector). One :class:`IrisSession` per iriscom address is shared by every component configured with
+that address (camera and filter wheel), so the two never talk to iriscom at the same time:
+
+* a short command (``sync``, ``et``, ``clear``, ``xfer``) waits for a running short command;
+* while a long operation (exposure, filter move) runs, every request that needs iriscom gets ``4008`` (busy)
+  at once; values that TIC keeps itself (``camerastate``, ``position`` ...) are answered at once;
+* a long operation always runs to the end, also when the client stops waiting: iriscom finishes it anyway,
+  and TIC keeps its result (``lastimage``, ``position``).
+
+Protocol settings are in ``iris_ccd_config.yml``; settings of a device (address, filters, detector, the NATS
+subject of the detector temperature) in the observatory configuration of its component.
+
+Code (``obsrv/protocols/iris_ccd``):
+
+* ``iris_ccd_connector.py``: :class:`IrisCcdConnector`: the Ocabox connector interface, the tables of handlers,
+  IRIS CCD errors translated to Ocabox codes, the sessions;
+* ``iris_ccd_session.py``: :class:`IrisSession`: replies of iriscom, the UDP endpoint, short commands and long
+  operations, :class:`CameraState`;
+* ``handlers/``: the handlers, one mixin of :class:`IrisCcdConnector` per device kind (``camera``,
+  ``filterwheel``; ``base``: parameters, options, ``connected``);
+* ``iris_ccd_telemetry.py``: :class:`TelemetryValue`, the detector temperature from NATS;
+* ``iris_ccd_settings.py``: ``iris_ccd_config.yml`` read and checked; ``iris_ccd_exceptions.py``: the errors.
+"""
 import asyncio
 import logging
-import os
-from typing import Iterable, Callable, Tuple, Dict
-import confuse
+from typing import Callable, Dict, Optional
+
+from obcom.data_colection.address import AddressError
+from obcom.data_colection.coded_error import BaseCodedError, TreeOtherError, TreeStructureError
+from obcom.data_colection.value import TreeValueError
+from serverish.messenger import get_callbacksubscriber
 
 from obsrv.protocols.alpaca.alpaca_connector import Connector
-from obcom.data_colection.coded_error import TreeOtherError, TreeStructureError
+from obsrv.protocols.iris_ccd.handlers import CameraHandlers, FilterWheelHandlers
+from obsrv.protocols.iris_ccd.iris_ccd_exceptions import (IrisBusy, IrisConfigError, IrisDeviceError,
+                                                          IrisProtocolError, IrisTimeout)
+from obsrv.protocols.iris_ccd.iris_ccd_session import CameraState, IrisReply, IrisSession, parse_reply, split_reply
+from obsrv.protocols.iris_ccd.iris_ccd_settings import _CAMERA, _FILTERWHEEL, ProtocolSettings, load_protocol_config
+from obsrv.protocols.iris_ccd.iris_ccd_telemetry import TelemetryValue
+
+#: what other modules and the tests import from here (also from before the split into modules)
+__all__ = ['IrisCcdConnector', 'IrisSession', 'IrisReply', 'CameraState', 'TelemetryValue', 'ProtocolSettings',
+           'load_protocol_config', 'parse_reply', 'split_reply',
+           'IrisTimeout', 'IrisProtocolError', 'IrisDeviceError', 'IrisBusy', 'IrisConfigError']
 
 logger = logging.getLogger(__name__.rsplit('.')[-1])
 
-CONFIG_PATH = os.path.join(os.path.dirname(__file__), 'iris_ccd_config.yml')
+#: Failures of the link to iriscom (no answer, ICMP port unreachable, socket errors) -> 4005.
+#: ``TimeoutError`` (and ``IrisTimeout``) is an ``OSError`` subclass.
+_TRANSPORT_ERRORS = (OSError, asyncio.TimeoutError)
 
-# Socket-level failures that indicate the device is unreachable.
-# Surfaced as TreeOtherError(4005, NORMAL) so cycle-query subscribers
-# self-recover via ErrorPolicy.SERVICE staged-backoff retries when the
-# device returns. NORMAL (not TEMPORARY) because ECONNREFUSED on TCP
-# is a sustained device-offline state, not a single missed-poll blip
-# — the operator should have visibility into a multi-day outage, and
-# SERVICE preset's throttled logging gives that without the silent
-# retry-forever pathology.
-_TEMPORARY_IO_ERRORS = (ConnectionError, BrokenPipeError, OSError,
-                        asyncio.TimeoutError, TimeoutError)
 
-class IrisCcdProtocol(asyncio.DatagramProtocol):
-    def __init__(self, response_future: asyncio.Future):
-        super().__init__()
-        self.response_future = response_future
-        self.transport = None
+class IrisCcdConnector(CameraHandlers, FilterWheelHandlers, Connector):
+    """Connector of components with ``protocol: iris_ccd`` (kinds ``camera`` and ``filterwheel``)."""
 
-    def connection_made(self, transport: asyncio.DatagramTransport):
-        self.transport = transport
+    #: iriscom address -> session, shared by every connector (camera and filter wheel are separate components
+    #: with separate connectors, but one iriscom).
+    _sessions: Dict[str, IrisSession] = {}
+    #: NATS subject -> its last value.
+    _telemetry: Dict[str, TelemetryValue] = {}
+    #: Creates a serverish callback subscriber; replaced in tests.
+    subscriber_factory = staticmethod(get_callbacksubscriber)
 
-    def datagram_received(self, data: bytes, addr: Tuple[str, int]):
-        if not self.response_future.done():
-            self.response_future.set_result(data)
-
-    def error_received(self, exc: Exception):
-        if not self.response_future.done():
-            self.response_future.set_exception(exc)
-
-    def connection_lost(self, exc: Exception):
-        if not self.response_future.done():
-            self.response_future.set_exception(exc or ConnectionError("Connection lost"))
-
-class IrisCcdConnector(Connector):
-    def __init__(self, **kwargs):
+    def __init__(self, settings: Optional[dict] = None, **kwargs):
         super().__init__(**kwargs)
-        self._load_config()
-        self._endpoints = {} # Map: address -> (transport, protocol)
-        self._locks = {}     # Map: address -> asyncio.Lock
+        cfg = settings if settings is not None else load_protocol_config()
+        try:
+            self.settings = ProtocolSettings(cfg)
+        except IrisConfigError as e:
+            raise RuntimeError(str(e)) from e
+        self._get_handlers: Dict[str, Dict[str, Callable]] = {
+            _CAMERA: {
+                'name': self._info_getter(_CAMERA, 'name'),
+                'description': self._info_getter(_CAMERA, 'description'),
+                'connected': self._get_connected,
+                'camerastate': self._get_camerastate,
+                'imageready': self._get_imageready,
+                'percentcompleted': self._get_percentcompleted,
+                'lastexposureduration': self._get_lastexposureduration,
+                'lastexposurestarttime': self._get_lastexposurestarttime,
+                'lastimage': self._get_lastimage,
+                'ccdtemperature': self._get_ccdtemperature,
+                'sensorname': self._option_getter('sensorname'),
+                'cameraxsize': self._option_getter('cameraxsize'),
+                'cameraysize': self._option_getter('cameraysize'),
+                'exposuremin': self._option_getter('exposuremin'),
+                'exposuremax': self._option_getter('exposuremax'),
+                'numx': self._get_numx,
+                'numy': self._get_numy,
+                'xfer': self._get_xfer,
+                **{name: self._fixed_getter(name) for name in self.settings.camera_fixed},
+            },
+            _FILTERWHEEL: {
+                'name': self._info_getter(_FILTERWHEEL, 'name'),
+                'description': self._info_getter(_FILTERWHEEL, 'description'),
+                'connected': self._get_connected,
+                'position': self._get_position,
+                'names': self._get_names,
+                'focusoffsets': self._get_focusoffsets,
+            },
+        }
+        self._put_handlers: Dict[str, Dict[str, Callable]] = {
+            _CAMERA: {
+                'connected': self._put_connected,
+                'startexposure': self._put_startexposure,
+                'clear': self._put_clear,
+                'xfer': self._put_xfer,
+                'binx': self._frame_setter('binx'),
+                'biny': self._frame_setter('biny'),
+                'startx': self._frame_setter('startx'),
+                'starty': self._frame_setter('starty'),
+                'numx': self._frame_setter('numx'),
+                'numy': self._frame_setter('numy'),
+            },
+            _FILTERWHEEL: {
+                'connected': self._put_connected,
+                'position': self._put_position,
+                'rehome': self._put_rehome,
+            },
+        }
         logger.info('IrisCcdConnector created')
 
-    def _load_config(self):
-        logger.info(f"Loading IRIS CCD configuration from: {CONFIG_PATH}")
-        try:
-            config = confuse.Configuration('IrisCcdConnector', __name__)
-            config.set_file(CONFIG_PATH)
-            self._packet_size = config['settings']['packet_size'].get(int)
-            self._timeout = config['settings']['command_timeout'].get(float)
-            self._command_map = config['mappings']['commands'].get(dict)
-            self._actions_map = config['mappings']['actions'].get(dict)
-            logger.info("IRIS CCD configuration loaded successfully.")
-        except (confuse.ConfigReadError, FileNotFoundError) as e:
-            logger.error(f"CRITICAL: Could not read IRIS CCD config file. Error: {e}")
-            raise RuntimeError("IRIS CCD connector configuration is missing or corrupted.") from e
-
-    async def _get_endpoint(self, address: str):
-        if address not in self._locks:
-            self._locks[address] = asyncio.Lock()
-        
-        async with self._locks[address]:
-            if address in self._endpoints:
-                return self._endpoints[address]
-            
-            try:
-                host, port_str = address.split(':')
-                port = int(port_str)
-                loop = asyncio.get_running_loop()
-                # Create a protocol with a dummy future initially
-                protocol = IrisCcdProtocol(asyncio.Future())
-                transport, protocol = await loop.create_datagram_endpoint(
-                    lambda: protocol,
-                    remote_addr=(host, port)
-                )
-                self._endpoints[address] = (transport, protocol)
-                logger.info(f"UDP endpoint created for {address}")
-                return transport, protocol
-            except Exception as e:
-                logger.error(f"Failed to connect UDP to {address}: {e}")
-                raise
-
-    def _drop_endpoint(self, address: str) -> None:
-        """Remove a cached UDP endpoint and close its transport.
-
-        The transport owns the underlying socket FD; dropping the cache entry
-        without closing it orphans the socket (asyncio keeps it registered with
-        the event loop), leaking one FD per timeout/reconnect. With the device
-        unreachable that leaks continuously until RLIMIT_NOFILE is exhausted.
-        """
-        entry = self._endpoints.pop(address, None)
-        if entry is not None:
-            transport, _protocol = entry
-            try:
-                transport.close()
-            except Exception:
-                pass
-
-    async def _execute_command(self, address: str, command_str: str) -> str:
-        # Get endpoint first to ensure locks are created
-        transport, protocol = await self._get_endpoint(address)
-        
-        # Lock per address to ensure sequential request-response on the same socket
-        async with self._locks[address]:
-            if not transport or transport.is_closing():
-                 # Reconnect logic: close + drop the stale endpoint before recreating
-                 self._drop_endpoint(address)
-                 transport, protocol = await self._get_endpoint(address)
-
-            try:
-                response_future = asyncio.get_running_loop().create_future()
-                # Update future in the protocol instance
-                protocol.response_future = response_future
-                
-                command_bytes = command_str.encode('utf-8')
-                packet_to_send = command_bytes.ljust(self._packet_size, b'\0')
-                
-                logger.debug(f"IRIS CCD OUT ({address}) >>> {command_str}")
-                transport.sendto(packet_to_send)
-                
-                data = await asyncio.wait_for(response_future, timeout=self._timeout)
-                response = data.split(b'\0', 1)[0].decode('utf-8')
-                logger.debug(f"IRIS CCD IN ({address}) <<< {response}")
-
-                if "OKAY" in response:
-                    # Znajdujemy pozycję słowa OKAY i zwracamy wszystko, co po nim występuje
-                    index = response.find("OKAY")
-                    return response[index + 4:].strip()
-                else:
-                    raise RuntimeError(f"IRIS CCD error: {response}")
-
-            except asyncio.TimeoutError:
-                logger.error(f"IRIS CCD command '{command_str}' timed out.")
-                # Force reconnect on timeout to be safe — close the transport so the
-                # UDP socket FD is released, not just dropped from the cache.
-                self._drop_endpoint(address)
-                raise TimeoutError("IRIS CCD did not respond in time.")
-            except Exception as e:
-                logger.error(f"Error during IRIS CCD command: {e}")
-                raise
+    # ------------------------------------------------------------------ Connector interface
 
     async def get(self, component: 'Component', variable: str, kind=None, **data):
-        address = component.get_option_recursive('address')
-        if not address:
-             logger.error(f"No address for component {component.sys_id}")
-             return None
-             
-        try:
-            command_def = self._command_map[component.kind][variable]
-        except KeyError:
-            raise TreeStructureError(
-                code=3002,
-                message=f"Method {variable!r} is not implemented on {component.kind}",
-                severity=TreeStructureError.SEVERITY_CRITICAL,
-            ) from None
-
-        try:
-            command_base = command_def.get('command')
-            if command_base is None:
-                raise TreeStructureError(
-                    code=3002,
-                    message=f"Malformed command definition for {variable!r} on {component.kind}: missing 'command' key",
-                    severity=TreeStructureError.SEVERITY_CRITICAL,
-                )
-            get_arg = command_def.get('get_arg')
-            if get_arg:
-                command = f"{command_base} {get_arg}"
-            else:
-                command = command_base
-            
-            # 1. Pobieramy surowy tekst z kamery
-            raw_response = await self._execute_command(address, command)
-            
-            # 2. TŁUMACZENIE STANU KAMERY NA STANDARD ALPACA
-            if component.kind == 'camera' and variable == 'camerastate':
-                resp_upper = raw_response.upper()
-                if "EXPOS" in resp_upper:
-                    return 2  # CameraExposing
-                elif "WAIT" in resp_upper:
-                    return 1  # CameraWaiting
-                elif "READ" in resp_upper:
-                    return 3  # CameraReading
-                elif "DOWNLOAD" in resp_upper:
-                    return 4  # CameraDownload
-                elif "ERROR" in resp_upper or "FAIL" in resp_upper:
-                    return 5  # CameraError
-                else:
-                    # Dla "OK" i wszelkich innych statusów spoczynkowych
-                    return 0  # CameraIdle
-            
-            # 3. Zwracamy odpowiedź (jeśli to nie jest camerastate, zwróci tekst)
-            return raw_response
-
-        except _TEMPORARY_IO_ERRORS as e:
-            # Device unreachable — sustained external state. Surface as
-            # 4005 NORMAL so cycle-query subscribers self-recover via
-            # ErrorPolicy.SERVICE retries when the device returns.
-            raise TreeOtherError(address=None, code=4005,
-                                 message=f"IRIS CCD unreachable on GET {component.kind}.{variable}: {e}",
-                                 severity=TreeOtherError.SEVERITY_NORMAL) from e
-        except RuntimeError as e:
-            # Device replied with a non-OKAY response (raised in _execute_command).
-            # The connector worked; the instrument reported a fault — surface as
-            # 4009 NORMAL so the client tells it apart from a TIC-internal failure.
-            raise TreeOtherError(address=None, code=4009,
-                                 message=f"IRIS CCD device error on GET {component.kind}.{variable}: {e}",
-                                 severity=TreeOtherError.SEVERITY_NORMAL) from e
+        return await self._serve('GET', self._get_handlers, component, variable, data)
 
     async def put(self, component: 'Component', variable: str, kind=None, **data):
-        address = component.get_option_recursive('address')
-        if not address:
-             return {"status": "failed", "error": "No address"}
-
-        try:
-            command_def = self._command_map[component.kind][variable]
-        except KeyError:
-            raise TreeStructureError(
-                code=3002,
-                message=f"Method {variable!r} is not implemented on {component.kind}",
-                severity=TreeStructureError.SEVERITY_CRITICAL,
-            ) from None
-
-        try:
-            command_base = command_def.get('command')
-            if command_base is None:
-                raise TreeStructureError(
-                    code=3002,
-                    message=f"Malformed command definition for {variable!r} on {component.kind}: missing 'command' key",
-                    severity=TreeStructureError.SEVERITY_CRITICAL,
-                )
-            if not data:
-                return {"status": "failed", "error": "Missing input value."}
-            value = list(data.values())[0]
-            command = f"{command_base} {value}"
-            response = await self._execute_command(address, command)
-            return {"status": "ok", "response": response}
-        except _TEMPORARY_IO_ERRORS as e:
-            raise TreeOtherError(address=None, code=4005,
-                                 message=f"IRIS CCD unreachable on PUT {component.kind}.{variable}: {e}",
-                                 severity=TreeOtherError.SEVERITY_NORMAL) from e
-        except RuntimeError as e:
-            raise TreeOtherError(address=None, code=4009,
-                                 message=f"IRIS CCD device error on PUT {component.kind}.{variable}: {e}",
-                                 severity=TreeOtherError.SEVERITY_NORMAL) from e
+        return await self._serve('PUT', self._put_handlers, component, variable, data)
 
     async def call(self, component: 'Component', function: str, **data):
+        return await self.put(component, function, **data)
+
+    async def _serve(self, operation: str, handlers: Dict[str, Dict[str, Callable]], component, variable: str,
+                     data: dict):
+        handler = handlers.get(component.kind, {}).get(variable.lower())
+        if handler is None:
+            raise TreeStructureError(code=3002,
+                                     message=f"{operation} {variable!r} is not implemented on {component.kind} "
+                                             f"({component.sys_id}) by the IRIS CCD protocol",
+                                     severity=TreeStructureError.SEVERITY_CRITICAL)
+        where = f"{operation} {component.kind}.{variable}"
+        try:
+            return await handler(component, data)
+        except (BaseCodedError, asyncio.CancelledError):
+            raise
+        except IrisBusy as e:
+            raise TreeOtherError(code=4008, severity=TreeOtherError.SEVERITY_TEMPORARY,
+                                 message=f"IRIS CCD busy ({e.operation} in progress), {where} refused")
+        except IrisDeviceError as e:
+            logger.warning(f"IRIS CCD device error on {where}: {e.message}")
+            raise TreeOtherError(code=4009, severity=TreeOtherError.SEVERITY_NORMAL,
+                                 message=f"IRIS CCD device error on {where}: {e.message}", device_errno=e.code)
+        except IrisProtocolError as e:
+            logger.error(f"IRIS CCD reply not understood on {where}: {e}")
+            raise TreeValueError(code=2002, message=f"IRIS CCD reply not understood on {where}: {e}")
+        except IrisConfigError as e:
+            logger.error(f"IRIS CCD configuration error on {where}: {e}")
+            raise TreeStructureError(code=3001, message=str(e), severity=TreeStructureError.SEVERITY_CRITICAL)
+        except (TypeError, ValueError) as e:
+            raise AddressError(code=1003, message=f"Wrong parameters for {where}: {e}")
+        except _TRANSPORT_ERRORS as e:
+            logger.warning(f"IRIS CCD unreachable on {where}: {e}")
+            raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_NORMAL,
+                                 message=f"IRIS CCD unreachable on {where}: {e}")
+
+    # ------------------------------------------------------------------ sessions
+
+    def _session(self, component) -> IrisSession:
         address = component.get_option_recursive('address')
         if not address:
-             return {"status": "failed", "error": "No address"}
+            raise IrisConfigError(f"{component.sys_id}: no 'address' (host:port of iriscom) in the configuration")
+        host, sep, port = str(address).rpartition(':')
+        if not sep or not host or not port.isdigit():
+            raise IrisConfigError(f"{component.sys_id}: address {address!r} is not host:port")
+        key = f'{host}:{int(port)}'
+        session = self._sessions.get(key)
+        if session is None or session.loop is not asyncio.get_running_loop():
+            if session is not None:
+                session.close()
+            session = IrisSession(host, int(port), self.settings)
+            self._sessions[key] = session
+        return session
 
-        action_steps = self._actions_map.get(function)
-        if not action_steps:
-            return {"status": "unknown_function"}
-        
-        logger.info(f"Executing IRIS CCD action: {function} with data {data}")
-        try:
-            last_response = None
-            for step in action_steps:
-                command_base = step['command']
-                value_template = step.get('value')
-                
-                if value_template is None:
-                    command = command_base
-                elif isinstance(value_template, str) and value_template.startswith('{'):
-                    arg_name = value_template.strip('{}')
-                    if arg_name not in data:
-                        raise ValueError(f"Missing argument '{arg_name}' for action '{function}'")
-                    command = f"{command_base} {data[arg_name]}"
-                else:
-                    command = f"{command_base} {value_template}"
-                
-                last_response = await self._execute_command(address, command)
-            return {"status": f"action_{function}_completed", "response": last_response}
-        except _TEMPORARY_IO_ERRORS as e:
-            raise TreeOtherError(address=None, code=4005,
-                                 message=f"IRIS CCD unreachable on CALL {function}: {e}",
-                                 severity=TreeOtherError.SEVERITY_NORMAL) from e
-        except RuntimeError as e:
-            raise TreeOtherError(address=None, code=4009,
-                                 message=f"IRIS CCD device error on CALL {function}: {e}",
-                                 severity=TreeOtherError.SEVERITY_NORMAL) from e
+    @classmethod
+    def close_all(cls) -> None:
+        """Close every UDP endpoint and forget sessions and telemetry (server stop, tests)."""
+        for session in cls._sessions.values():
+            session.close()
+        cls._sessions.clear()
+        for telemetry in cls._telemetry.values():
+            if telemetry.reading_task is not None and not telemetry.reading_task.done():
+                telemetry.reading_task.cancel()
+        cls._telemetry.clear()
 
-    async def subscribe(self, variables: Iterable[Tuple[str, str]], callback: Callable):
-        pass
+    @classmethod
+    async def aclose_all(cls) -> None:
+        subscribers = [t.subscriber for t in cls._telemetry.values() if t.subscriber is not None]
+        cls.close_all()
+        for subscriber in subscribers:
+            try:
+                await subscriber.close()
+            except Exception as e:
+                logger.debug(f"Closing a NATS subscriber failed: {e}")
