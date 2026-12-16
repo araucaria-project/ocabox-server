@@ -7,13 +7,18 @@ from typing import Iterable, Callable, Tuple
 from aiohttp import ServerConnectionError, ClientConnectionError
 from aiohttp.resolver import DefaultResolver
 from obcom.data_colection.address import AddressError
-from obcom.data_colection.coded_error import TreeOtherError
+from obcom.data_colection.coded_error import TreeOtherError, TreeStructureError
 from obcom.data_colection.value import TreeValueError
+from serverish.base.burst_log import BurstLog
 
 from obsrv.protocols.alpaca.alpaca_exceptions import AlpacaError, AlpacaHttpError, RequestConnectionError, \
     AlpacaHttp400Error, AlpacaHttp500Error, AlpacaContentTypeError
 
 logger = logging.getLogger(__name__.rsplit('.')[-1])
+
+#: A request failing over and over is logged once in full, then summed up once per window (the repeats go to
+#: DEBUG): a dead endpoint polled every few seconds must not flood the journal.
+_LOG_BURST_WINDOW = 600.0  # s
 
 
 #: ALPACA device types the server scan probes (``/<type>/<n>/description`` etc.): the ASCOM interfaces TIC
@@ -24,6 +29,12 @@ ASCOM_DEVICE_TYPES = ('telescope', 'dome', 'camera', 'filterwheel', 'focuser', '
 # Vendor SDK error codes that map to TreeOtherError(4008) "device busy".
 # 20072 = Andor DRV_ACQUIRING (acquisition in progress).
 _DEVICE_BUSY_ERRNOS = frozenset({20072})
+
+# ASCOM errors saying the driver does not have the member at all: 0x400 NotImplemented (e.g. a CommandBool the
+# driver lacks), 0x40C ActionNotImplemented (a vendor Action it does not know). They are the driver's permanent
+# answer, not a fault, so they map to 3002 CRITICAL like any other unimplemented method: a polling client stops
+# instead of retrying forever. Only a different driver changes them, i.e. a configuration change on the device.
+_NOT_IMPLEMENTED_ERRNOS = frozenset({0x400, 0x40C})
 
 # --- HTTP session tuning -----------------------------------------------------
 # A single long-lived ClientSession per connector (instead of a fresh session per
@@ -76,6 +87,8 @@ class AlpacaConnector(Connector):
         # Guards lazy creation of the shared session so concurrent first requests
         # don't each spin up their own. Bound to the running loop on first await.
         self._session_lock = asyncio.Lock()
+        self._burst_log = BurstLog(logger, window=_LOG_BURST_WINDOW)
+        self._not_implemented_seen: set[str] = set()  # requests already reported as not implemented
         logger.info('Alpaca connector created, ClientId=%d', self.client_id)
         super().__init__(**kwargs)
 
@@ -249,8 +262,7 @@ class AlpacaConnector(Connector):
         session = await self._ensure_session()
         try:
             resp = await get_response(session)
-        except IOError as exc:
-            logger.error(f'Connection to {url} failed')
+        except IOError as exc:  # logged once by the caller (raise_tree_exeption)
             raise RequestConnectionError from exc
         return resp.get("Value", None)
 
@@ -299,28 +311,42 @@ class AlpacaConnector(Connector):
             resp = await self._put(url, **data)
             return resp
         except Exception as e:
-            self.raise_tree_exeption(e, address=url)
+            # Action / CommandBool / CommandString / CommandBlind share one URL per device: the verb tells them apart
+            self.raise_tree_exeption(e, address=url, verb=data.get('Action') or data.get('Command'))
 
-    def raise_tree_exeption(self, exception: Exception, address: str | None):
+    def raise_tree_exeption(self, exception: Exception, address: str | None, verb: str | None = None):
+        """Map the exception of an ALPACA request to its coded tree error, logging the failure once.
+
+        Failures are logged as bursts per request (``address`` and ``verb``): a request failing on every poll
+        writes one line in full, then one summary per :data:`_LOG_BURST_WINDOW`.
+
+        :param exception: what the request raised
+        :param address: URL of the request
+        :param verb: vendor ``Action`` / ``Command`` of a PUT, which shares its URL with the device's other verbs
+        """
+        request = f"{address} {verb}" if verb else str(address)
         try:
             raise exception
         except asyncio.CancelledError:
             raise
         except AlpacaHttp400Error as e:
-            # if server alpaca return 400 error
-            logger.warning(f"Alpaca throw error 400 for request {address}")
+            self._log_failure(request, f"Alpaca HTTP 400 ({e.message}) for {request}")
             raise TreeValueError(address=None, code=2002, message=e.message)
         except AlpacaHttp500Error as e:
-            # if server alpaca return 500 error
-            logger.warning(f"Alpaca throw error 500 for request {address}")
+            self._log_failure(request, f"Alpaca HTTP 500 ({e.message}) for {request}")
             raise TreeValueError(address=None, code=2002, message=e.message)
         except AlpacaContentTypeError as e:
-            # if server alpaca return data in wrong format
-            logger.warning(f"Alpaca throw error AlpacaContentTypeError for request {address}")
+            self._log_failure(request, f"Alpaca reply is not JSON for {request}")
             raise TreeValueError(address=None, code=2002, message=e.message)
         except AlpacaError as e:
-            # when server alpaca throws an error with a numeric value
-            logger.warning(f"Alpaca numeric error {e.error_number} for request {address}: {e.message}")
+            if e.error_number in _NOT_IMPLEMENTED_ERRNOS:
+                self._log_not_implemented(request, e)
+                raise TreeStructureError(code=3002,
+                                         message=f"Not implemented by the device driver: {request} "
+                                                 f"(ALPACA error {e.error_number}: {e.message})",
+                                         severity=TreeStructureError.SEVERITY_CRITICAL,
+                                         device_errno=e.error_number)
+            self._log_failure(request, f"Alpaca error {e.error_number} for {request}: {e.message}")
             if e.error_number in _DEVICE_BUSY_ERRNOS:
                 raise TreeOtherError(address=None, code=4008, message=e.message,
                                      severity=TreeOtherError.SEVERITY_TEMPORARY)
@@ -333,17 +359,15 @@ class AlpacaConnector(Connector):
                                  severity=TreeOtherError.SEVERITY_NORMAL,
                                  device_errno=e.error_number)
         except AlpacaHttpError as e:
-            # if server alpaca return unresolved error
-            logger.warning(f"Alpaca throw AlpacaHttpError for request {address}")
+            self._log_failure(request, f"Alpaca HTTP error ({e.message}) for {request}")
             raise TreeValueError(address=None, code=2002, message=e.message)
         except RequestConnectionError:
-            # when can not connect to alpaca
-            logger.warning(f"Server alpaca is not responding at {address}")
+            self._log_failure(request, f"Server alpaca is not responding at {request}")
             raise TreeOtherError(address=None, code=4005, message=f"Server alpaca is not responding at {address}",
                                  severity=TreeOtherError.SEVERITY_TEMPORARY)
         except asyncio.TimeoutError:
             # Catching error TimeoutError does NOT conflict with the main timeout on task in Router
-            logger.warning(f"Server alpaca is not responding at address {address} before timeout")
+            self._log_failure(request, f"Server alpaca is not responding at {request} before timeout")
             raise TreeOtherError(address=None, code=4005, message=f"Server alpaca is not responding at {address}",
                                  severity=TreeOtherError.SEVERITY_TEMPORARY)
         except (TypeError, ValueError):
@@ -351,11 +375,27 @@ class AlpacaConnector(Connector):
             logger.warning(f"Alpaca driver get wrong arguments to run function")
             raise AddressError(address=address, code=1003, message=f"Wrong arguments for method")
         except ServerConnectionError as e:
-            logger.warning(f"AioHTTP error throw error {str(e)} for request {address}")
+            self._log_failure(request, f"AioHTTP error {e} for {request}")
             raise TreeValueError(address=None, code=2002, message=str(e), severity=TreeOtherError.SEVERITY_TEMPORARY)
         except ClientConnectionError as e:
-            logger.warning(f"AioHTTP error throw error {str(e)} for request {address}")
+            self._log_failure(request, f"AioHTTP error {e} for {request}")
             raise TreeValueError(address=None, code=2002, message=str(e))
+
+    def _log_failure(self, request: str, message: str) -> None:
+        """A failed request, logged as one burst per request (:class:`serverish.base.burst_log.BurstLog`)."""
+        self._burst_log.warning(f"Failures of {request}", message)
+
+    def _log_not_implemented(self, request: str, error: AlpacaError) -> None:
+        """A request its driver does not implement: one WARNING per request for the life of the server.
+
+        Clients stop on the 3002 CRITICAL answer, but every new subscriber asks once more; that answer is already
+        known, so it goes to DEBUG."""
+        if request in self._not_implemented_seen:
+            logger.debug(f"Not implemented by the device driver (again): {request}")
+            return
+        self._not_implemented_seen.add(request)
+        logger.warning(f"Not implemented by the device driver: {request} (ALPACA error {error.error_number}: "
+                       f"{error.message}); answered with 3002, its further requests are logged at DEBUG")
 
 
     async def _put(self, url, **data):
@@ -382,8 +422,7 @@ class AlpacaConnector(Connector):
         session = await self._ensure_session()
         try:
             resp = await get_response(session)
-        except IOError as exc:
-            logger.error(f'Connection to {url} failed')
+        except IOError as exc:  # logged once by the caller (raise_tree_exeption)
             raise RequestConnectionError from exc
         return resp.get("Value", None)
 
@@ -421,31 +460,24 @@ class AlpacaConnector(Connector):
         :raise AlpacaError: when server alpaca throws an error with a numeric value
         :raise AlpacaHttpError: if server alpaca return unresolved error
         :return: None
+
+        Nothing is logged here: the caller logs the failure once (:meth:`AlpacaConnector.raise_tree_exeption`).
         """
-        try:
-            url = response.url
-        except Exception:
-            url = 'unknown-url'
         if response.status == 400:
-            logger.error(f'Alpaca HTTP 400 error, ({response.reason}) for {url}')
             raise AlpacaHttp400Error(response.reason)
         elif response.status == 500:
-            logger.error(f'Alpaca HTTP 500 error, ({response.reason}) for {url}')
             raise AlpacaHttp500Error(response.reason)
         # other errors like for example 404
         try:
             response.raise_for_status()
         except aiohttp.ClientResponseError as e:
-            logger.error(f'Alpaca HTTP {e.status} error for {e.request_info.real_url}')
-            raise AlpacaHttpError(str(e.message))
+            raise AlpacaHttpError(f'{e.status} {e.message}')
         # try to convert to json and get errors
         try:
             j = await response.json()
         except aiohttp.ContentTypeError as e:
-            logger.error(f'Alpaca content type error. Status {response.status} error for {url}')
             raise AlpacaContentTypeError from e
         if j["ErrorNumber"] != 0:
-            logger.error(f'Alpaca error, code={j["ErrorNumber"]}, msg={j["ErrorMessage"]} for {url}')
             raise AlpacaError(j["ErrorNumber"], j["ErrorMessage"])
 
 
