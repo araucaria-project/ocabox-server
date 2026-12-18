@@ -39,15 +39,16 @@ import asyncio
 import logging
 from typing import Callable, Dict, Optional
 
-from obcom.data_colection.address import AddressError
 from obcom.data_colection.coded_error import BaseCodedError, TreeOtherError, TreeStructureError
 from obcom.data_colection.value import TreeValueError
 from serverish.messenger import get_callbacksubscriber
 
 from obsrv.protocols.alpaca.alpaca_connector import Connector
+from obsrv.protocols.connector_support import FailureLog, wrong_argument
 from obsrv.protocols.iris_ccd.handlers import CameraHandlers, FilterWheelHandlers
 from obsrv.protocols.iris_ccd.iris_ccd_exceptions import (IrisBusy, IrisConfigError, IrisDeviceError,
-                                                          IrisProtocolError, IrisTimeout)
+                                                          IrisProtocolError, IrisRequestError,
+                                                          IrisTelemetryUnavailable, IrisTimeout, IrisUnreachable)
 from obsrv.protocols.iris_ccd.iris_ccd_session import CameraState, IrisReply, IrisSession, parse_reply, split_reply
 from obsrv.protocols.iris_ccd.iris_ccd_settings import _CAMERA, _FILTERWHEEL, ProtocolSettings, load_protocol_config
 from obsrv.protocols.iris_ccd.iris_ccd_telemetry import TelemetryValue
@@ -55,11 +56,12 @@ from obsrv.protocols.iris_ccd.iris_ccd_telemetry import TelemetryValue
 #: what other modules and the tests import from here (also from before the split into modules)
 __all__ = ['IrisCcdConnector', 'IrisSession', 'IrisReply', 'CameraState', 'TelemetryValue', 'ProtocolSettings',
            'load_protocol_config', 'parse_reply', 'split_reply',
-           'IrisTimeout', 'IrisProtocolError', 'IrisDeviceError', 'IrisBusy', 'IrisConfigError']
+           'IrisTimeout', 'IrisUnreachable', 'IrisProtocolError', 'IrisDeviceError', 'IrisBusy', 'IrisConfigError',
+           'IrisRequestError', 'IrisTelemetryUnavailable']
 
 logger = logging.getLogger(__name__.rsplit('.')[-1])
 
-#: Failures of the link to iriscom (no answer, ICMP port unreachable, socket errors) -> 4005.
+#: Failures of the link to iriscom (no answer, ICMP port unreachable, socket errors, ``IrisUnreachable``) -> 4005.
 #: ``TimeoutError`` (and ``IrisTimeout``) is an ``OSError`` subclass.
 _TRANSPORT_ERRORS = (OSError, asyncio.TimeoutError)
 
@@ -82,6 +84,7 @@ class IrisCcdConnector(CameraHandlers, FilterWheelHandlers, Connector):
             self.settings = ProtocolSettings(cfg)
         except IrisConfigError as e:
             raise RuntimeError(str(e)) from e
+        self._failures = FailureLog(logger)
         self._get_handlers: Dict[str, Dict[str, Callable]] = {
             _CAMERA: {
                 'name': self._info_getter(_CAMERA, 'name'),
@@ -153,7 +156,7 @@ class IrisCcdConnector(CameraHandlers, FilterWheelHandlers, Connector):
                                      message=f"{operation} {variable!r} is not implemented on {component.kind} "
                                              f"({component.sys_id}) by the IRIS CCD protocol",
                                      severity=TreeStructureError.SEVERITY_CRITICAL)
-        where = f"{operation} {component.kind}.{variable}"
+        where = f"{operation} {component.sys_id}.{variable}"
         try:
             return await handler(component, data)
         except (BaseCodedError, asyncio.CancelledError):
@@ -162,21 +165,28 @@ class IrisCcdConnector(CameraHandlers, FilterWheelHandlers, Connector):
             raise TreeOtherError(code=4008, severity=TreeOtherError.SEVERITY_TEMPORARY,
                                  message=f"IRIS CCD busy ({e.operation} in progress), {where} refused")
         except IrisDeviceError as e:
-            logger.warning(f"IRIS CCD device error on {where}: {e.message}")
+            self._failures.failure(where, f"IRIS CCD device error on {where}: {e.message}")
             raise TreeOtherError(code=4009, severity=TreeOtherError.SEVERITY_NORMAL,
                                  message=f"IRIS CCD device error on {where}: {e.message}", device_errno=e.code)
         except IrisProtocolError as e:
-            logger.error(f"IRIS CCD reply not understood on {where}: {e}")
+            self._failures.failure(where, f"IRIS CCD reply not understood on {where}: {e}")
             raise TreeValueError(code=2002, message=f"IRIS CCD reply not understood on {where}: {e}")
         except IrisConfigError as e:
-            logger.error(f"IRIS CCD configuration error on {where}: {e}")
+            self._failures.failure(where, f"IRIS CCD configuration error on {where}: {e}")
             raise TreeStructureError(code=3001, message=str(e), severity=TreeStructureError.SEVERITY_CRITICAL)
-        except (TypeError, ValueError) as e:
-            raise AddressError(code=1003, message=f"Wrong parameters for {where}: {e}")
+        except IrisRequestError as e:
+            raise wrong_argument(f"{where}: {e}")
+        except IrisTelemetryUnavailable as e:
+            self._failures.failure(where, f"IRIS CCD {where}: {e}")
+            raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_NORMAL, message=f"{where}: {e}")
         except _TRANSPORT_ERRORS as e:
-            logger.warning(f"IRIS CCD unreachable on {where}: {e}")
+            self._failures.failure(where, f"IRIS CCD unreachable on {where}: {e}")
             raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_NORMAL,
                                  message=f"IRIS CCD unreachable on {where}: {e}")
+        except Exception as e:      # a fault of TIC: loud (with the traceback), but once per burst
+            self._failures.unexpected(where, e)
+            raise TreeValueError(code=2002, severity=TreeValueError.SEVERITY_NORMAL,
+                                 message=f"IRIS CCD internal error on {where}: {type(e).__name__}: {e}")
 
     # ------------------------------------------------------------------ sessions
 

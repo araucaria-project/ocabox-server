@@ -3,9 +3,9 @@
 import logging
 from typing import Any, Dict, Tuple
 
-from obcom.data_colection.address import AddressError
 from obcom.data_colection.coded_error import TreeStructureError
 
+from obsrv.protocols.connector_support import wrong_argument
 from obsrv.protocols.iris_ccd.iris_ccd_exceptions import IrisConfigError
 from obsrv.protocols.iris_ccd.iris_ccd_session import IrisSession
 from obsrv.protocols.iris_ccd.handlers.base import HandlerBase
@@ -95,7 +95,7 @@ class FilterWheelHandlers(HandlerBase):
         for name, s in filters.items():
             if s == slot:
                 return slot, name
-        raise AddressError(code=1003, message=f"Slot {slot} has no filter in the configuration; available: "
+        raise wrong_argument(f"Slot {slot} has no filter in the configuration; available: "
                                               f"{', '.join(f'{n}={s}' for n, s in filters.items())}")
 
     async def _put_position(self, component, data) -> dict:

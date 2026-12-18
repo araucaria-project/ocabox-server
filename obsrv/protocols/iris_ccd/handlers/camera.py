@@ -11,10 +11,11 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, Optional
 
-from obcom.data_colection.address import AddressError
-from obcom.data_colection.coded_error import TreeOtherError
+from serverish.base.exceptions import ServerishError
 
-from obsrv.protocols.iris_ccd.iris_ccd_exceptions import IrisConfigError, IrisDeviceError, IrisProtocolError
+from obsrv.protocols.connector_support import wrong_argument
+from obsrv.protocols.iris_ccd.iris_ccd_exceptions import (IrisConfigError, IrisDeviceError, IrisProtocolError,
+                                                          IrisTelemetryUnavailable)
 from obsrv.protocols.iris_ccd.iris_ccd_session import IrisReply, IrisSession
 from obsrv.protocols.iris_ccd.iris_ccd_telemetry import TelemetryValue
 from obsrv.protocols.iris_ccd.handlers.base import HandlerBase
@@ -61,7 +62,7 @@ class CameraHandlers(HandlerBase):
         low = float(self._option(component, 'exposuremin'))
         high = float(self._option(component, 'exposuremax'))
         if not low <= duration <= high:
-            raise AddressError(code=1003, message=f"Duration {duration} s outside {low}..{high} s")
+            raise wrong_argument(f"Duration {duration} s outside {low}..{high} s")
         if not light:
             logger.warning(f"{component.sys_id}: Light=False requested, but iriscom has no shutter; "
                            f"the exposure is taken as usual")
@@ -93,9 +94,8 @@ class CameraHandlers(HandlerBase):
             if not match:
                 raise IrisDeviceError(None, f"exposure ended without image files: {reply.message!r}")
             image = self._image_info(match.group('name'), started, duration, light)
-        except BaseException as e:
+        except BaseException as e:      # logged by IrisSession._run_operation
             camera.fail(str(e) or type(e).__name__)
-            logger.error(f"IRIS CCD ({session.address}): exposure {duration} s failed: {e}")
             raise
         camera.finish(image)
         logger.info(f"IRIS CCD ({session.address}): exposure {duration} s done, {image['name']}")
@@ -139,13 +139,13 @@ class CameraHandlers(HandlerBase):
         host = self._param(data, 'Host')
         host = self.settings.xfer_disabled_host if host in (None, '') else str(host)
         if not host or any(c.isspace() or ord(c) < 32 for c in host):
-            raise AddressError(code=1003, message=f"Parameter 'Host' must be one word, got {host!r}")
+            raise wrong_argument(f"Parameter 'Host' must be one word, got {host!r}")
         command = f"{self.settings.commands['xfer']} {host}"
         port = self._param(data, 'Port', required=False)
         if port is not None:
             port = self._as_int(port, 'Port')
             if not 0 <= port <= 65535:
-                raise AddressError(code=1003, message=f"Parameter 'Port' must be 0..65535, got {port}")
+                raise wrong_argument(f"Parameter 'Port' must be 0..65535, got {port}")
             command += f" {port}"
         session = self._session(component)
         reply = await session.command(command, self.settings.timeouts['command'])
@@ -166,13 +166,11 @@ class CameraHandlers(HandlerBase):
                 pass
         if telemetry.value is None:
             why = f" (reader: {telemetry.reader_error})" if telemetry.reader_error else ''
-            raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_NORMAL,
-                                 message=f"No detector temperature received from {telemetry.subject}{why}")
+            raise IrisTelemetryUnavailable(f"no detector temperature received from {telemetry.subject}{why}")
         age = time.time() - telemetry.ts
         if age > float(cfg['max_age']):
-            raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_NORMAL,
-                                 message=f"Detector temperature from {telemetry.subject} is {age:.0f} s old "
-                                         f"(limit {float(cfg['max_age']):.0f} s)")
+            raise IrisTelemetryUnavailable(f"detector temperature from {telemetry.subject} is {age:.0f} s old "
+                                           f"(limit {float(cfg['max_age']):.0f} s)")
         return telemetry.value
 
     async def _telemetry_for(self, cfg: dict) -> TelemetryValue:
@@ -184,20 +182,19 @@ class CameraHandlers(HandlerBase):
         if telemetry.reader_alive() or time.monotonic() < telemetry.next_subscribe:
             return telemetry
         telemetry.next_subscribe = time.monotonic() + self.settings.resubscribe_interval
-        try:
-            if telemetry.subscriber is not None:
+        if telemetry.subscriber is not None:
+            try:
                 await telemetry.subscriber.close()
-        except Exception:
-            pass
+            except ServerishError as e:
+                logger.debug(f"IRIS CCD: closing the ended reader of {subject} failed: {e}")
         try:
             subscriber = self.subscriber_factory(subject, deliver_policy=self.settings.deliver_policy)
             reading = await subscriber.subscribe(telemetry.on_message)
-        except Exception as e:
+        except ServerishError as e:
             telemetry.subscriber = None
             telemetry.reading_task = None
             telemetry.reader_error = str(e) or type(e).__name__
-            raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_NORMAL,
-                                 message=f"Cannot subscribe to {subject}: {telemetry.reader_error}") from e
+            raise IrisTelemetryUnavailable(f"cannot subscribe to {subject}: {telemetry.reader_error}") from e
         telemetry.subscriber = subscriber
         telemetry.reading_task = getattr(reading, 'task', reading)
         telemetry.reader_error = None
@@ -236,6 +233,6 @@ class CameraHandlers(HandlerBase):
             else:
                 allowed = int(self.settings.camera_fixed[name])
             if value != allowed:
-                raise AddressError(code=1003, message=f"IRIS CCD supports only {name} = {allowed}, got {value}")
+                raise wrong_argument(f"IRIS CCD supports only {name} = {allowed}, got {value}")
             return None
         return setter

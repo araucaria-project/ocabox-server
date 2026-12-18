@@ -2,8 +2,9 @@
 TCP errors. ECONNREFUSED, broken pipe, and timeouts against the device
 must surface as ``TreeOtherError(4005, NORMAL)`` so cycle-query
 subscribers running ``ErrorPolicy.SERVICE`` (PMS-style daemons)
-auto-recover when the device returns. Device-replied errors (raised as
-``RuntimeError`` inside the connector) must surface as
+auto-recover when the device returns. Device-replied errors (an
+``E<code>`` reply of iriscom, ``FAILED`` / ``DENIED`` / ``COMMAND ERROR``
+of Pilar, a numeric ALPACA error) must surface as
 ``TreeOtherError(4009, NORMAL)`` ("device reported an error") rather than
 being swallowed.
 
@@ -20,23 +21,20 @@ from obcom.data_colection.coded_error import TreeOtherError, TreeStructureError
 from obcom.data_colection.response_error import ResponseError
 from obsrv.protocols.alpaca.alpaca_connector import AlpacaConnector
 from obsrv.protocols.alpaca.alpaca_exceptions import AlpacaError
-from obsrv.protocols.iris_ccd.iris_ccd_connector import IrisCcdConnector
-from obsrv.protocols.pilar.pilar_connector import PilarConnector
+from obsrv.protocols.iris_ccd.iris_ccd_connector import IrisCcdConnector, IrisReply
+from obsrv.protocols.pilar.pilar_connector import PilarConnector, PilarDeviceError, PilarUnavailable
+from obsrv.protocols.pilar.pilar_tpl2 import Tpl2Busy, Tpl2CommandError, Tpl2LinkError, Tpl2Timeout
+from test.protocols.iris_ccd.fake_iriscom import fast_settings as iris_fast_settings
+from test.protocols.pilar.helpers import component as pilar_component, fast_settings as pilar_fast_settings
 
 
-def _make_iris_connector() -> IrisCcdConnector:
-    """Build an IrisCcdConnector skipping cfg load — only the fields we
-    exercise in the get/put/call paths need to be set."""
-    c = IrisCcdConnector.__new__(IrisCcdConnector)
-    c._command_map = {
-        'camera': {
-            'camerastate': {'command': 'STATUS'},
-            'binx': {'command': 'BINX'},
-        },
-    }
-    c._actions_map = {
-        'startexposure': [{'command': 'EXPOSE', 'value': '{duration}'}],
-    }
+def _make_iris_connector(command: AsyncMock) -> IrisCcdConnector:
+    """An IrisCcdConnector whose iriscom session answers through ``command`` (no sockets)."""
+    c = IrisCcdConnector(settings=iris_fast_settings())
+    session = MagicMock()
+    session.busy_with = None
+    session.command = command
+    c._session = MagicMock(return_value=session)
     return c
 
 
@@ -49,75 +47,54 @@ def _make_iris_component(kind: str = 'camera', address: str = '127.0.0.1:8888') 
 
 
 class IrisCcdTransientErrorsTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncTearDown(self):
+        IrisCcdConnector.close_all()
+
     async def test_get_connection_refused_raises_4005_normal(self):
-        connector = _make_iris_connector()
-        connector._execute_command = AsyncMock(
-            side_effect=ConnectionRefusedError(111, 'Connection refused')
-        )
+        connector = _make_iris_connector(AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')))
         with self.assertRaises(TreeOtherError) as ctx:
-            await connector.get(_make_iris_component(), 'camerastate')
+            await connector.get(_make_iris_component(), 'connected')
         self.assertEqual(ctx.exception.code, 4005)
         self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
 
     async def test_get_timeout_raises_4005_normal(self):
-        connector = _make_iris_connector()
-        connector._execute_command = AsyncMock(side_effect=asyncio.TimeoutError())
+        connector = _make_iris_connector(AsyncMock(side_effect=asyncio.TimeoutError()))
         with self.assertRaises(TreeOtherError) as ctx:
-            await connector.get(_make_iris_component(), 'camerastate')
+            await connector.get(_make_iris_component(), 'connected')
         self.assertEqual(ctx.exception.code, 4005)
         self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
 
     async def test_get_broken_pipe_raises_4005_normal(self):
-        connector = _make_iris_connector()
-        connector._execute_command = AsyncMock(side_effect=BrokenPipeError())
+        connector = _make_iris_connector(AsyncMock(side_effect=BrokenPipeError()))
         with self.assertRaises(TreeOtherError) as ctx:
-            await connector.get(_make_iris_component(), 'camerastate')
+            await connector.get(_make_iris_component(), 'xfer')
         self.assertEqual(ctx.exception.code, 4005)
         self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
 
-    async def test_get_runtime_error_raises_4009_normal(self):
-        """Device-replied error (RuntimeError raised inside _execute_command
-        when the device returns non-OKAY) surfaces as 4009 NORMAL ("device
-        reported an error") — the connector worked, the instrument faulted;
-        distinct from a TIC-internal value-build failure, retryable per the
-        client ErrorPolicy."""
-        connector = _make_iris_connector()
-        connector._execute_command = AsyncMock(
-            side_effect=RuntimeError('IRIS CCD error: PARAM_OUT_OF_RANGE')
-        )
+    async def test_device_error_reply_raises_4009_normal(self):
+        """iriscom answered ``E<code>``: the connector worked, the instrument faulted — 4009 NORMAL with the
+        iriscom code in ``device_errno``, distinct from a TIC-internal value-build failure."""
+        connector = _make_iris_connector(AsyncMock(
+            return_value=IrisReply(command='clear', ok=False, code=300, message='Reset failed.')))
         with self.assertRaises(TreeOtherError) as ctx:
-            await connector.get(_make_iris_component(), 'camerastate')
+            await connector.put(_make_iris_component(), 'clear')
         self.assertEqual(ctx.exception.code, 4009)
         self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
+        self.assertEqual(ctx.exception.kwargs.get('device_errno'), 300)
 
     async def test_put_connection_refused_raises_4005_normal(self):
-        connector = _make_iris_connector()
-        connector._execute_command = AsyncMock(
-            side_effect=ConnectionRefusedError(111, 'Connection refused')
-        )
+        connector = _make_iris_connector(AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')))
         with self.assertRaises(TreeOtherError) as ctx:
-            await connector.put(_make_iris_component(), 'binx', value=2)
+            await connector.put(_make_iris_component(), 'xfer', Host='aux')
         self.assertEqual(ctx.exception.code, 4005)
         self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
 
-    async def test_put_runtime_error_raises_4009_normal(self):
-        connector = _make_iris_connector()
-        connector._execute_command = AsyncMock(
-            side_effect=RuntimeError('IRIS CCD error: BUSY')
-        )
+    async def test_put_device_error_raises_4009_normal(self):
+        connector = _make_iris_connector(AsyncMock(
+            return_value=IrisReply(command='sync', ok=False, code=300, message='Camera electronics not responding.')))
         with self.assertRaises(TreeOtherError) as ctx:
-            await connector.put(_make_iris_component(), 'binx', value=2)
+            await connector.put(_make_iris_component(), 'connected', Connected=True)
         self.assertEqual(ctx.exception.code, 4009)
-        self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
-
-    async def test_call_connection_refused_raises_4005_normal(self):
-        connector = _make_iris_connector()
-        connector._execute_command = AsyncMock(
-            side_effect=ConnectionRefusedError(111, 'Connection refused')
-        )
-        with self.assertRaises(TreeOtherError) as ctx:
-            await connector.call(_make_iris_component(), 'startexposure', duration=1.0)
-        self.assertEqual(ctx.exception.code, 4005)
         self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
 
 
@@ -186,46 +163,46 @@ class AlpacaDeviceErrorTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 4008)
 
 
-def _make_pilar_connector() -> PilarConnector:
-    c = PilarConnector.__new__(PilarConnector)
-    c._command_map = {'mount': {'rightascension': 'POSITION.MOUNT.RA'}}
-    c._actions_map = {}
-    c._timeouts = {'get': 1.0, 'set': 1.0}
-    c._focuser_multiplier = 1
+def _make_pilar_connector(read: AsyncMock) -> PilarConnector:
+    """A PilarConnector whose link reads through ``read`` (no sockets, no watcher)."""
+    c = PilarConnector(settings=pilar_fast_settings())
+    link = MagicMock()
+    link.read = read
+    c._link = MagicMock(return_value=link)
     return c
 
 
 class PilarTransientErrorsTest(unittest.IsolatedAsyncioTestCase):
-    """Pilar surfaces the same ``_TEMPORARY_IO_ERRORS`` family — verify
-    severity matches iris (NORMAL, not TEMPORARY) so the convention is
-    consistent across instrument connectors."""
+    """Pilar: a refused or lost link is sustained (4005 NORMAL, like IRIS-CCD); a single missed reply or a pool
+    momentarily without a free connection is a blip the next poll absorbs (4005 TEMPORARY); a refusal by Pilar is
+    the device's answer (4009 NORMAL)."""
 
-    async def test_get_connection_refused_raises_4005_normal(self):
-        connector = _make_pilar_connector()
-        connector._get_connection_resources = AsyncMock(
-            side_effect=ConnectionError('Pilar at 127.0.0.1:65432 not reachable')
-        )
-        connector._is_outage = MagicMock(return_value=True)  # suppress the warning log
-        component = MagicMock()
-        component.kind = 'mount'
-        component.sys_id = 'pilar.mount'
-        component.get_option_recursive.return_value = '127.0.0.1:65432'
-
+    async def _get(self, error: BaseException) -> TreeOtherError:
+        connector = _make_pilar_connector(AsyncMock(side_effect=error))
         with self.assertRaises(TreeOtherError) as ctx:
-            await connector.get(component, 'rightascension')
-        self.assertEqual(ctx.exception.code, 4005)
-        self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
+            await connector.get(pilar_component('telescope', '127.0.0.1:65432'), 'azimuth')
+        return ctx.exception
 
-    async def test_get_timeout_raises_4005_normal(self):
-        connector = _make_pilar_connector()
-        connector._get_connection_resources = AsyncMock(side_effect=asyncio.TimeoutError())
-        connector._is_outage = MagicMock(return_value=True)
-        component = MagicMock()
-        component.kind = 'mount'
-        component.sys_id = 'pilar.mount'
-        component.get_option_recursive.return_value = '127.0.0.1:65432'
+    async def test_connection_refused_raises_4005_normal(self):
+        e = await self._get(Tpl2LinkError('cannot connect to 127.0.0.1:65432: Connection refused'))
+        self.assertEqual((e.code, e.severity), (4005, ResponseError.SEVERITY_NORMAL))
 
-        with self.assertRaises(TreeOtherError) as ctx:
-            await connector.get(component, 'rightascension')
-        self.assertEqual(ctx.exception.code, 4005)
-        self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
+    async def test_outage_raises_4005_normal(self):
+        e = await self._get(PilarUnavailable('Pilar at 127.0.0.1:65432 has not answered for over 180 s'))
+        self.assertEqual((e.code, e.severity), (4005, ResponseError.SEVERITY_NORMAL))
+
+    async def test_missed_reply_raises_4005_temporary(self):
+        e = await self._get(Tpl2Timeout('no reply from Pilar'))
+        self.assertEqual((e.code, e.severity), (4005, ResponseError.SEVERITY_TEMPORARY))
+
+    async def test_no_free_connection_is_transport_not_device_busy(self):
+        """An exhausted pool says nothing about the device: 4005 TEMPORARY, never 4008 ("device busy")."""
+        e = await self._get(Tpl2Busy('Pilar 127.0.0.1:65432: no free connection in 5 s'))
+        self.assertEqual((e.code, e.severity), (4005, ResponseError.SEVERITY_TEMPORARY))
+
+    async def test_device_refusals_raise_4009_normal(self):
+        for error in (PilarDeviceError('Pilar: POSITION.HORIZONTAL.AZ FAILED'),
+                      Tpl2CommandError('GET POSITION.HORIZONTAL.AZ', 'DENIED')):
+            with self.subTest(error=type(error).__name__):
+                e = await self._get(error)
+                self.assertEqual((e.code, e.severity), (4009, ResponseError.SEVERITY_NORMAL))

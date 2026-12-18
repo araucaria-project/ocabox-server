@@ -44,8 +44,12 @@ class MountProcedures(ProcedureBase):
         return link.value(await link.read(s.state_track), s.state_track) == s.tracking_value
 
     async def _get_slewing(self, component, data) -> bool:
+        """True while a move the connector commanded has not ended (TIC's own knowledge, also during a freeze);
+        otherwise from the motion of the mount, which needs a current position (4005 TEMPORARY in a freeze)."""
         link = self._link(component)
-        await link.read(self.settings.state_azimuth)     # raises when no value is known (e.g. a long freeze)
+        if link.mount_commanded_busy():
+            return True
+        await link.read(self.settings.state_azimuth)     # raises when there is no current position
         return link.slewing()
 
     async def _get_at_park(self, component, data) -> bool:
@@ -115,7 +119,10 @@ class MountProcedures(ProcedureBase):
         await link.restore_derotator()
 
     async def _min_altitude(self, link: PilarLink, may_ask: bool) -> Optional[float]:
-        """90 - the zenith distance limit of Pilar; None when it is not known yet and Pilar cannot be asked now."""
+        """90 - the zenith distance limit of Pilar; None when it is not known yet and Pilar cannot be asked now.
+
+        The link reads the limit as soon as Pilar answers, so it is normally known. A Pilar which answers but does
+        not give it is a fault: the slew is refused (4009), never sent without the check."""
         var = self.settings.slew_altaz.str('zd_limit')
         cached = link.cached_limit(var)
         if cached is not None:
@@ -125,8 +132,8 @@ class MountProcedures(ProcedureBase):
         try:
             return 90.0 - await link.limit(var)
         except (PilarUnsupported, PilarDeviceError, PilarReplyError) as e:
-            logger.warning(f"Pilar: no zenith distance limit ({e}); altitude not checked")
-            return -90.0
+            raise PilarDeviceError(f"the zenith distance limit of Pilar ({var}) cannot be read ({e}); "
+                                   f"slew refused, the altitude cannot be checked") from e
 
     def _check_altitude(self, alt: float, min_alt: Optional[float]) -> None:
         low = min_alt if min_alt is not None else -90.0

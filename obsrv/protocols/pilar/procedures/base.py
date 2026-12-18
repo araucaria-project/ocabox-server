@@ -3,8 +3,9 @@ request, limits of an axis."""
 import math
 from typing import Optional, Tuple
 
-from obcom.data_colection.address import AddressError
+from obcom.data_colection.coded_error import TreeOtherError
 
+from obsrv.protocols.connector_support import wrong_argument
 from obsrv.protocols.pilar.pilar_link import PilarLink
 from obsrv.protocols.pilar.pilar_settings import PilarSettings
 
@@ -32,7 +33,7 @@ class ProcedureBase:
             if str(key).lower() == name.lower():
                 return value
         if required:
-            raise AddressError(code=1003, message=f"Missing parameter {name!r}")
+            raise wrong_argument(f"Missing parameter {name!r}")
         return None
 
     @staticmethod
@@ -42,9 +43,9 @@ class ProcedureBase:
                 raise TypeError
             result = float(value)
         except (TypeError, ValueError):
-            raise AddressError(code=1003, message=f"Parameter {name!r} must be a number, got {value!r}")
+            raise wrong_argument(f"Parameter {name!r} must be a number, got {value!r}")
         if not math.isfinite(result):
-            raise AddressError(code=1003, message=f"Parameter {name!r} must be finite, got {value!r}")
+            raise wrong_argument(f"Parameter {name!r} must be finite, got {value!r}")
         return result
 
     @staticmethod
@@ -55,12 +56,11 @@ class ProcedureBase:
             return bool(value)
         if isinstance(value, str) and value.strip().lower() in ('true', 'false'):
             return value.strip().lower() == 'true'
-        raise AddressError(code=1003, message=f"Parameter {name!r} must be true or false, got {value!r}")
+        raise wrong_argument(f"Parameter {name!r} must be true or false, got {value!r}")
 
     @staticmethod
-    def _out_of_range(name: str, value: float, low: float, high: float, unit: str = '') -> AddressError:
-        return AddressError(code=1003, message=f"Parameter {name!r} = {value:g}{unit} is outside "
-                                               f"{low:g}..{high:g}{unit}")
+    def _out_of_range(name: str, value: float, low: float, high: float, unit: str = '') -> TreeOtherError:
+        return wrong_argument(f"Parameter {name!r} = {value:g}{unit} is outside {low:g}..{high:g}{unit}")
 
     # ------------------------------------------------------------------ limits
 

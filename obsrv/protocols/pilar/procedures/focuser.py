@@ -97,7 +97,11 @@ class FocuserProcedures(ProcedureBase):
                 try:
                     await asyncio.shield(link.set(p.str('syncmode'), saved))
                     link.focus_syncmode_saved = None
-                except BaseException as e:
+                except asyncio.CancelledError:
+                    logger.warning(f"Pilar {link.address}: focuser move cancelled while SYNCMODE was being "
+                                   f"restored to {saved}; the restore goes on")
+                    raise
+                except Exception as e:
                     logger.warning(f"Pilar {link.address}: focuser SYNCMODE not restored to {saved}: {e}")
 
     async def _focuser_wait(self, link: PilarLink, target: float) -> bool:

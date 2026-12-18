@@ -3,6 +3,47 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.14.0]
+### Added
+- IRIS-CCD connector rewritten (ZukPiotr): one `IrisSession` per iriscom address shared by the camera and the
+  filter wheel, replies matched to their command, long operations (exposure, filter move) shielded so they run to
+  the end when the client stops waiting, the detector temperature read from NATS. New component options:
+  `exposuremin`, `exposuremax`, `cameraxsize`, `cameraysize`, `sensorname`, `ccdtemperature: {subject, value_path,
+  max_age}` (camera) and `filters` (filter wheel); without them the requests that need them answer `3001`.
+- Pilar connector rewritten (ZukPiotr): a TPL2 client with a pool of connections (a reserved seat for stopping the
+  mount, extra ones for long moves, a breaker after a failed connect), `PilarLink` with a watcher whose snapshot
+  answers reads, and Pilar's periodic freezes handled (commands done after the freeze, tracking resumed).
+  Procedures for the mount, covers, focuser and derotator.
+- IRIS-CCD: iriscom that does not answer makes the session fail at once (`4005 NORMAL`) for
+  `timeouts.unreachable_cooldown`, then it is asked again; queued requests no longer wait 5 s each.
+- IRIS-CCD: after a long operation timed out the session stays busy (`4008`) until iriscom answers `sync`, so no
+  command waits in iriscom's socket to run later; past `timeouts.unsettled_limit` the answer is `4005 NORMAL`.
+- Pilar: static limits (ZD, focuser) are read as soon as Pilar answers; idle connections are closed when an outage
+  begins; TCP keepalive on TPL2 connections.
+### Changed
+- IRIS-CCD and Pilar log failed requests as bursts (one line in full, then one summary per 600 s), like ALPACA;
+  the burst log is shared (`obsrv/protocols/connector_support.py`).
+- IRIS-CCD and Pilar: a wrong argument is `4007` (was `1003`, which is request bookkeeping); an unexpected exception
+  is `2002 NORMAL` logged with its traceback (was taken for a wrong argument, or reached the tree untranslated).
+- Pilar: no free connection in the pool is `4005 TEMPORARY` (was `4008` "device busy"); `COMMAND ERROR` is `4009`
+  (was `2002`); a plain SET asked during a freeze waits for its end and answers with its outcome (was done in the
+  background after answering success).
+- Pilar: a read during a freeze, or in `post_freeze_guard` after it, is `4005 TEMPORARY`: there is no current
+  value, and an older one is not passed off as current (the connector of #74 served values up to
+  `freeze_snapshot_max_age` = 30 s old stamped as current; the setting is removed). The cache masks the gap within
+  the client's T2; a client that wants to ride through IRIS freezes (16-18 s) declares a T2 above that. `slewing`
+  stays answered from TIC's own knowledge while a move it commanded has not ended.
+- Pilar: a slew is refused (`4009`) when Pilar answers but does not give its ZD limit (was sent with the altitude
+  unchecked).
+- IRIS-CCD: `filterwheel.unknown_position` is `-1` again and may not be a slot number (`0` read as slot 0).
+- `TreeIrisObservatory` is the ALPACA tree adapter with its own configuration section
+  (`data_collection.TreeIrisObservatory`) and closes the IRIS-CCD sessions and Pilar links on stop.
+### Fixed
+- IRIS-CCD telemetry reader: only `ServerishError` is a NATS failure (`4005`); other exceptions are not hidden.
+- Pilar: cancelling a background operation no longer swallows the cancellation of its caller.
+### Removed
+- The unused direct `nats-py` dependency.
+
 ## [2.13.0]
 ### Changed
 - ALPACA: a driver's `NotImplemented` (0x400, e.g. a `CommandBool` it lacks) and `ActionNotImplemented` (0x40C, an

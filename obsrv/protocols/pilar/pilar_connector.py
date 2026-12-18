@@ -37,11 +37,11 @@ import asyncio
 import logging
 from typing import Callable, Dict, Iterable, Optional, Tuple
 
-from obcom.data_colection.address import AddressError
 from obcom.data_colection.coded_error import BaseCodedError, TreeOtherError, TreeStructureError
 from obcom.data_colection.value import TreeValueError
 
 from obsrv.protocols.alpaca.alpaca_connector import Connector
+from obsrv.protocols.connector_support import FailureLog, wrong_argument
 from obsrv.protocols.pilar.pilar_exceptions import (PilarBusy, PilarConfigError, PilarDeviceError, PilarError,
                                                     PilarReplyError, PilarTransient, PilarUnavailable,
                                                     PilarUnsupported)
@@ -106,6 +106,7 @@ class PilarConnector(MountProcedures, CoverProcedures, FocuserProcedures, Rotato
             self.settings = PilarSettings(cfg, _PROCEDURES)
         except PilarConfigError as e:
             raise RuntimeError(f"Pilar connector configuration: {e}") from e
+        self._failures = FailureLog(logger)
         logger.info('PilarConnector created')
 
     # ------------------------------------------------------------------ Connector interface
@@ -129,7 +130,7 @@ class PilarConnector(MountProcedures, CoverProcedures, FocuserProcedures, Rotato
                                   severity=TreeStructureError.SEVERITY_CRITICAL)
 
     async def _serve(self, operation: str, component, variable: str, data: dict):
-        where = f"{operation} {component.kind}.{variable}"
+        where = f"{operation} {component.sys_id}.{variable}"
         try:
             mapping = self.settings.components.get(component.kind)
             if mapping is None:
@@ -156,31 +157,36 @@ class PilarConnector(MountProcedures, CoverProcedures, FocuserProcedures, Rotato
             return await self._run(entry, mode, component, data)
         except (BaseCodedError, asyncio.CancelledError):
             raise
-        except (PilarBusy, Tpl2Busy) as e:
+        except PilarBusy as e:
             raise TreeOtherError(code=4008, severity=TreeOtherError.SEVERITY_TEMPORARY,
                                  message=f"Pilar busy, {where} refused: {e}")
-        except PilarDeviceError as e:
-            logger.warning(f"Pilar device error on {where}: {e}")
+        except (PilarDeviceError, Tpl2CommandError) as e:
+            self._failures.failure(where, f"Pilar device error on {where}: {e}")
             raise TreeOtherError(code=4009, severity=TreeOtherError.SEVERITY_NORMAL,
                                  message=f"Pilar error on {where}: {e}")
         except PilarUnsupported as e:
             raise TreeStructureError(code=3002, severity=TreeStructureError.SEVERITY_CRITICAL,
                                      message=f"{where}: {e}")
         except PilarConfigError as e:
-            logger.error(f"Pilar configuration error on {where}: {e}")
+            self._failures.failure(where, f"Pilar configuration error on {where}: {e}")
             raise TreeStructureError(code=3001, message=str(e), severity=TreeStructureError.SEVERITY_CRITICAL)
-        except (PilarTransient, Tpl2Timeout) as e:
+        # Freezes, outages and a broken link are logged once by the link and its pool (when they begin and end),
+        # not for every request they fail.
+        except (PilarTransient, Tpl2Timeout, Tpl2Busy) as e:
+            # a freeze, a single missed reply, no free connection for a moment: the next poll gets through
             logger.debug(f"Pilar transient failure on {where}: {e}")
             raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_TEMPORARY,
                                  message=f"Pilar did not answer on {where}: {e}")
         except (PilarUnavailable, Tpl2LinkError, OSError) as e:
             raise TreeOtherError(code=4005, severity=TreeOtherError.SEVERITY_NORMAL,
                                  message=f"Pilar unreachable on {where}: {e}")
-        except (Tpl2ProtocolError, Tpl2CommandError, PilarReplyError) as e:
-            logger.error(f"Pilar reply not usable on {where}: {e}")
+        except (Tpl2ProtocolError, PilarReplyError) as e:
+            self._failures.failure(where, f"Pilar reply not usable on {where}: {e}")
             raise TreeValueError(code=2002, message=f"Pilar reply not usable on {where}: {e}")
-        except (TypeError, ValueError) as e:
-            raise AddressError(code=1003, message=f"Wrong parameters for {where}: {e}")
+        except Exception as e:      # a fault of TIC: loud (with the traceback), but once per burst
+            self._failures.unexpected(where, e)
+            raise TreeValueError(code=2002, severity=TreeValueError.SEVERITY_NORMAL,
+                                 message=f"Pilar internal error on {where}: {type(e).__name__}: {e}")
 
     async def _run(self, entry: MappingEntry, mode: str, component, data: dict):
         if entry.variable is not None:
@@ -189,15 +195,9 @@ class PilarConnector(MountProcedures, CoverProcedures, FocuserProcedures, Rotato
             if mode == 'get':
                 return link.value(await link.read(var), var)
             if len(data) != 1:
-                raise AddressError(code=1003, message=f"SET {var} needs exactly one parameter, got {len(data)}")
-            value = next(iter(data.values()))
-            if link.quiet():
-                async def later():
-                    await link.wait_settled(self.settings.outage_after)
-                    await link.set(var, value)
-                link.start_operation(f'set:{var}', f'SET {var} (after a Pilar freeze)', later())
-            else:
-                await link.set(var, value)
+                raise wrong_argument(f"SET {var} needs exactly one parameter, got {len(data)}")
+            # during a freeze the SET waits for its end (``command_freeze_wait``): the answer says whether it was done
+            await link.set(var, next(iter(data.values())))
             return None
         method_name, _ = _PROCEDURES[entry.procedure]
         return await getattr(self, method_name)(component, data, **entry.options)
