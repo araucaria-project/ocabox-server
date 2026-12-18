@@ -111,7 +111,6 @@ class PilarSettings:
         self.snapshot_max_age = w.num('snapshot_max_age')
         self.freeze_after = w.num('freeze_after')
         self.freeze_suspect_after = w.num('freeze_suspect_after')
-        self.freeze_snapshot_max_age = w.num('freeze_snapshot_max_age')
         self.post_freeze_guard = w.num('post_freeze_guard')
         self.outage_after = w.num('outage_after')
         self.command_freeze_wait = w.num('command_freeze_wait')

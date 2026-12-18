@@ -44,8 +44,12 @@ class MountProcedures(ProcedureBase):
         return link.value(await link.read(s.state_track), s.state_track) == s.tracking_value
 
     async def _get_slewing(self, component, data) -> bool:
+        """True while a move the connector commanded has not ended (TIC's own knowledge, also during a freeze);
+        otherwise from the motion of the mount, which needs a current position (4005 TEMPORARY in a freeze)."""
         link = self._link(component)
-        await link.read(self.settings.state_azimuth)     # raises when no value is known (e.g. a long freeze)
+        if link.mount_commanded_busy():
+            return True
+        await link.read(self.settings.state_azimuth)     # raises when there is no current position
         return link.slewing()
 
     async def _get_at_park(self, component, data) -> bool:

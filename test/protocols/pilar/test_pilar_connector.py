@@ -271,20 +271,26 @@ class MountTest(PilarTestCase):
 
 class FreezeTest(PilarTestCase):
 
-    async def test_read_during_a_freeze_gives_the_last_value(self):
+    async def test_read_during_a_freeze_is_temporary(self):
+        """During a freeze and the guard after it there is no current value: 4005 TEMPORARY, never an older value
+        passed off as current (the cache above masks the gap within the client's T2)."""
         self.assertEqual(await self.get(self.mount, 'azimuth'), 180.0)
         self.fake.freeze(0.8)
         await asyncio.sleep(0.5)
         self.assertTrue(self.link().frozen())
-        self.assertEqual(await self.get(self.mount, 'azimuth'), 180.0)
-        self.assertFalse(await self.get(self.mount, 'atpark'))
+        for name in ('azimuth', 'atpark', 'tracking', 'slewing'):
+            with self.subTest(name=name), self.assertRaises(TreeOtherError) as ctx:
+                await self.get(self.mount, name)
+            self.assertEqual((ctx.exception.code, ctx.exception.severity), (4005, ResponseError.SEVERITY_TEMPORARY))
         await asyncio.sleep(0.45)                                  # end of the freeze: READY_STATE 0, FAILED
         self.assertTrue(self.link().in_guard())
-        self.assertFalse(await self.get(self.mount, 'atpark'))     # the value from before the freeze
-        self.assertEqual(await self.get(self.mount, 'azimuth'), 180.0)
+        with self.assertRaises(TreeOtherError) as ctx:             # not the bogus READY_STATE=0 of Pilar
+            await self.get(self.mount, 'atpark')
+        self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_TEMPORARY)
         await asyncio.sleep(0.5)
         self.assertTrue(self.link().settled())
         self.assertEqual(await self.get(self.mount, 'azimuth'), 180.0)
+        self.assertFalse(await self.get(self.mount, 'atpark'))
 
     async def test_command_during_a_freeze_is_done_after_it(self):
         await self.get(self.mount, 'azimuth')
@@ -465,17 +471,8 @@ class ReviewRegressionTest(PilarTestCase):
         self.assertLessEqual(link.pool.open_connections(), 1)       # at most the watcher's, being reopened
 
 
-class ShortSnapshotTest(PilarTestCase):
-    changes = {'watcher.freeze_snapshot_max_age': 0.4, 'timeouts.greeting': 0.2}
-
-    async def test_read_late_in_a_long_freeze_is_temporary(self):
-        await self.get(self.mount, 'azimuth')
-        self.fake.freeze(1.2)
-        await asyncio.sleep(0.8)
-        with self.assertRaises(TreeOtherError) as ctx:
-            await self.get(self.mount, 'azimuth')
-        self.assertEqual(ctx.exception.code, 4005)
-        self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_TEMPORARY)
+class ShortGreetingTest(PilarTestCase):
+    changes = {'timeouts.greeting': 0.2}
 
     async def test_no_greeting_is_temporary_and_opens_no_breaker(self):
         await PilarConnector.aclose_all()

@@ -37,11 +37,11 @@ watcher:                       # watcher: jeden GET stanu co poll_interval, z ni
   poll_interval: 0.5           # [s]
   snapshot_max_age: 1.0        # [s] odczyt klienta z migawki, jeśli nie jest starsza
   freeze_after: 2.0            # [s] brak odpowiedzi tak długo = zamrożenie (zmierzone: 16-18 s co 58-82 s)
-  freeze_suspect_after: 0.5    # [s] brak odpowiedzi tak długo = możliwe zamrożenie: odczyty z ostatnich dobrych
-                               # wartości, komendy przyjmowane i wykonywane po zamrożeniu (zwykle 1-2 ms)
-  freeze_snapshot_max_age: 30.0  # [s] w zamrożeniu i w oknie po nim odczyt daje ostatnią wartość sprzed
-                               # zamrożenia, jeśli nie jest starsza; starsza: 4005 TEMPORARY
-  post_freeze_guard: 3.0       # [s] tyle po zamrożeniu FAILED i READY_STATE=0 są chwilowe (zmierzone: 1-2 s)
+  freeze_suspect_after: 0.5    # [s] brak odpowiedzi tak długo = możliwe zamrożenie: odczyty 4005 TEMPORARY (bez
+                               # starych wartości podanych jako bieżące), komendy wykonywane po zamrożeniu
+                               # (odpowiedź zwykle w 1-2 ms)
+  post_freeze_guard: 3.0       # [s] tyle po zamrożeniu FAILED i READY_STATE=0 są chwilowe (zmierzone: 1-2 s): odczyty
+                               # 4005 TEMPORARY
   outage_after: 180.0          # [s] zamrożenie dłuższe = awaria łącza: 4005 NORMAL, tracking nie jest wznawiany
   command_freeze_wait: 20.0    # [s] tyle wewnętrzna komenda connectora czeka na koniec zamrożenia
   retrack_attempts: 3          # próby wznowienia tracking po zamrożeniu (na końcu zamrożenia TRACK spada do 0)

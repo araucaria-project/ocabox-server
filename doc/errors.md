@@ -155,12 +155,16 @@ When the connector reached the device fine but the **device/driver itself report
 | IRIS-CCD: a long operation timed out, iriscom not answered since (up to `timeouts.unsettled_limit`) | `4008` | `TEMPORARY` |
 | IRIS-CCD: no answer, refusal, socket error; failing at once during `timeouts.unreachable_cooldown`; unsettled past its limit | `4005` | `NORMAL` |
 | IRIS-CCD: detector temperature not received from NATS, or older than `ccdtemperature.max_age` | `4005` | `NORMAL` |
-| Pilar: a freeze (no recent value), a single missed reply, no free pool connection for a moment | `4005` | `TEMPORARY` |
+| Pilar: a read during a freeze or the guard after it (no current value), a single missed reply, no free pool connection for a moment | `4005` | `TEMPORARY` |
 | Pilar: refused / lost link, outage (no answer for `outage_after`) | `4005` | `NORMAL` |
 | Device said no (see above) | `4009` | `NORMAL` |
 | A reply that cannot be understood | `2002` | `NORMAL` |
 | Protocol or component configuration missing or wrong | `3001` | `CRITICAL` |
 | Any other exception (a fault of TIC) | `2002` | `NORMAL`, logged with its traceback |
+
+Pilar freezes (IRIS: 16-18 s every 60-90 s while the telescope is on) are not masked by the connector: no value
+older than `snapshot_max_age` is answered as current. The cache masks the gap within the client's T2; a client that
+must ride through a freeze declares a T2 longer than it.
 
 Failed requests are logged as bursts per request (`obsrv/protocols/connector_support.py`, as ALPACA): the first in
 full, then one summary per 600 s. Pilar freezes and outages, and iriscom going silent, are logged by the link /

@@ -72,7 +72,6 @@ class PilarLink:
         self._forgotten: Dict[str, float] = {}    # variable -> when its snapshot value became out of date
         self._samples: Deque[Tuple[float, float, float]] = deque(maxlen=100)
         self._last_fast = -math.inf
-        self._good: Dict[str, Tuple[float, Tpl2Item]] = {}   # last values read outside freezes and guards
         self.polled_at: Optional[float] = None
         self.first_poll = asyncio.Event()
         self._unanswered_since: Optional[float] = None    # the watcher waits for Pilar since then
@@ -201,7 +200,6 @@ class PilarLink:
         now = time.monotonic()
         for var in variables:
             self._snapshot.pop(var.upper(), None)
-            self._good.pop(var.upper(), None)
             self._forgotten[var.upper()] = now
 
     async def set(self, var: str, value: Any, *, purpose: str = 'general', timeout: Optional[float] = None) -> None:
@@ -221,8 +219,9 @@ class PilarLink:
 
     async def read(self, var: str, *, fresh: bool = False, watch: bool = True) -> Tpl2Item:
         """The value of one variable: from the snapshot when fresh enough, otherwise one GET (and from then on
-        the watcher reads it too). During a freeze and the guard after it: the last value read before the
-        freeze, if not older than ``freeze_snapshot_max_age``."""
+        the watcher reads it too). During a freeze and the guard after it there is no current value:
+        :class:`PilarTransient` (4005 TEMPORARY). An older value is not passed off as current: whether a gap of a
+        freeze is acceptable is for the client to say (its T2), the cache above masks it within that bound."""
         key = var.upper()
         if watch:
             self._watched.setdefault(key, var)
@@ -231,10 +230,8 @@ class PilarLink:
             if self.quiet():
                 if self.unavailable():
                     self.raise_unavailable()
-                good = self._good.get(key)
-                if good is not None and now - good[0] <= self.settings.freeze_snapshot_max_age:
-                    return good[1]
-                raise PilarTransient(f"Pilar at {self.address} frozen, no recent value of {var}")
+                state = 'frozen' if not self.in_guard() else 'just after a freeze'
+                raise PilarTransient(f"Pilar at {self.address} {state}, no current value of {var}")
             snap = self._snapshot.get(key)
             if snap is not None and now - snap[0] <= self.settings.snapshot_max_age:
                 return snap[1]
@@ -253,8 +250,6 @@ class PilarLink:
             out[var.upper()] = item
             if var.upper() in self._watched:
                 self._snapshot[var.upper()] = (now, item)
-                if not self.in_guard():
-                    self._good[var.upper()] = (now, item)
         return out
 
     def value(self, item: Tpl2Item, var: str) -> Any:
@@ -395,13 +390,10 @@ class PilarLink:
 
     def _store(self, reply: Tpl2Reply, now: float, sent: float) -> None:
         s = self.settings
-        good = not self.in_guard()
         for key in list(self._watched):
             item = reply.items.get(key)
             if item is not None and self._forgotten.get(key, -math.inf) < sent:
                 self._snapshot[key] = (now, item)
-                if good:
-                    self._good[key] = (now, item)
         az = reply.items.get(s.state_azimuth.upper())
         alt = reply.items.get(s.state_altitude.upper())
         if az is not None and alt is not None and az.ok and alt.ok \
