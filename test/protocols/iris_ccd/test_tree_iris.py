@@ -1,5 +1,6 @@
-"""TreeIrisObservatory built from the `tree.iris` configuration of obsrv/config.yaml, with the camera and the
-filter wheel pointed at a fake iriscom: requests go client address -> tree -> device -> IRIS-CCD connector."""
+"""TreeIrisObservatory built from the IRIS configuration of the tests (``test/protocols/iris_tree.py``), with the
+camera and the filter wheel pointed at a fake iriscom: requests go client address -> tree -> device ->
+IRIS-CCD connector."""
 import asyncio
 import time
 import unittest
@@ -8,8 +9,8 @@ from obcom.data_colection.address import Address
 from obcom.data_colection.value_call import ValueRequest
 
 from obsrv.protocols.iris_ccd.iris_ccd_connector import IrisCcdConnector
-from obsrv.tree_components.specialized_components.tree_iris import TreeIrisObservatory
 from test.protocols.iris_ccd.fake_iriscom import FakeIriscom, fast_settings
+from test.protocols.iris_tree import IrisTestTree
 
 
 class TreeIrisTest(unittest.IsolatedAsyncioTestCase):
@@ -17,7 +18,7 @@ class TreeIrisTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         IrisCcdConnector.close_all()
         self.fake = await FakeIriscom.start()
-        self.tree = TreeIrisObservatory(component_name='iris-test', observatory_name='iris')
+        self.tree = IrisTestTree(component_name='iris-test', observatory_name='iris')
         observatory = self.tree._observatory
         for name in ('camera', 'filterwheel'):
             component = observatory.children[name]
@@ -58,7 +59,7 @@ class TreeIrisTest(unittest.IsolatedAsyncioTestCase):
     async def test_errors_through_the_tree(self):
         response = await self.request('filterwheel.position', 'PUT', Position=1)
         self.assertFalse(response.status)
-        self.assertEqual(response.error.code, 1003)
+        self.assertEqual(response.error.code, 4007)
         response = await self.request('camera.abortexposure', 'PUT')
         self.assertEqual(response.error.code, 3002)
         exposure = asyncio.create_task(self.request('camera.startexposure', 'PUT', Duration=0.3))

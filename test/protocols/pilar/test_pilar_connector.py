@@ -3,12 +3,12 @@ import asyncio
 import time
 import unittest
 
-from obcom.data_colection.address import AddressError
 from obcom.data_colection.coded_error import TreeOtherError, TreeStructureError
 from obcom.data_colection.response_error import ResponseError
 
 from obsrv.protocols.pilar.pilar_connector import (PilarBusy, PilarConnector, PilarLink, PilarTransient,
                                                    PilarUnsupported, load_protocol_config)
+from obsrv.protocols.pilar.pilar_settings import MappingEntry
 from obsrv.protocols.pilar.pilar_tpl2 import Tpl2Item, Tpl2Special
 from test.protocols.pilar.fake_pilar import FakePilar
 from test.protocols.pilar.helpers import component, fast_settings
@@ -131,7 +131,7 @@ class MappingTest(PilarTestCase):
         self.assertEqual(await self.put(self.focuser, 'action', Action='fansstatus', Parameters=''), 0)
         text = await self.put(self.mount, 'action', Action='telescope:errorstring', Parameters='')
         self.assertIn('ERR_USV_BatteryAlarm', text)
-        self.assertEqual(await self.put(self.mount, 'commandstring', Command='MotStat', Raw='True'), 'AZ on, ZD on')
+        self.assertEqual(await self.put(self.mount, 'commandstring', Command='MotStat', Raw='True'), 'true')
         self.assertIs(await self.get(self.mount, 'ispulseguiding'), False)
         self.assertEqual(await self.get(self.mount, 'sideofpier'), -1)
         for action in ('telescope:reportmaxalt',):
@@ -156,16 +156,16 @@ class MappingTest(PilarTestCase):
         await asyncio.gather(*(self.get(self.mount, 'azimuth') for _ in range(20)))
         self.assertLessEqual(self.fake.clients, 4)
 
-    async def test_wrong_parameters_are_1003(self):
+    async def test_wrong_parameters_are_4007(self):
         for name, data in (('slewtoaltazasync', {'Azimuth': 10}),
                            ('slewtoaltazasync', {'Azimuth': 10, 'Altitude': 'high'}),
                            ('slewtoaltazasync', {'Azimuth': 10, 'Altitude': 2.0}),      # below 90 - ZD limit
                            ('slewtocoordinatesasync', {'RightAscension': 25, 'Declination': 0}),
                            ('tracking', {'Tracking': 'maybe'})):
             with self.subTest(name=name, data=data):
-                with self.assertRaises(AddressError) as ctx:
+                with self.assertRaises(TreeOtherError) as ctx:
                     await self.put(self.mount, name, **data)
-                self.assertEqual(ctx.exception.code, 1003)
+                self.assertEqual(ctx.exception.code, 4007)
 
     async def test_no_epoch_is_3001(self):
         mount = component('telescope', self.fake.address, epoch=None)
@@ -261,8 +261,7 @@ class MountTest(PilarTestCase):
         await self.wait_slew_end(10.0)
         self.assertTrue(await self.get(self.mount, 'atpark'))
         self.assertFalse(self.fake.powered)
-        self.assertEqual(await self.put(self.mount, 'commandstring', Command='MotStat', Raw='True'),
-                         'AZ off, ZD off')
+        self.assertEqual(await self.put(self.mount, 'commandstring', Command='MotStat', Raw='True'), 'false')
 
     async def test_motoron_action_unparks(self):
         self.fake.powered, self.fake.ready_frac = False, 0.0
@@ -396,6 +395,76 @@ class FreezeTest(PilarTestCase):
         self.assertEqual(ctx.exception.severity, ResponseError.SEVERITY_NORMAL)
 
 
+class ReviewRegressionTest(PilarTestCase):
+    """Behaviour settled in the review of the IRIS connectors (ocabox-server PR #74)."""
+
+    async def test_set_during_a_freeze_waits_and_reports_the_outcome(self):
+        """A plain SET asked during a freeze waits for its end and answers only when it was done (no background
+        write reported as done before it happened); two SETs keep their order."""
+        self.connector.settings.components['focuser'].put['syncmode'] = \
+            MappingEntry(variable='POINTING.SETUP.FOCUS.SYNCMODE')
+        await self.get(self.focuser, 'position')
+        self.fake.freeze(0.6)
+        await asyncio.sleep(0.3)
+        started = time.monotonic()
+        first = asyncio.create_task(self.put(self.focuser, 'syncmode', Value=17))
+        await asyncio.sleep(0.01)
+        second = asyncio.create_task(self.put(self.focuser, 'syncmode', Value=18))
+        await asyncio.gather(first, second)
+        self.assertGreater(time.monotonic() - started, 0.25)        # waited for the end of the freeze
+        self.assertEqual(self.fake.S['POINTING.SETUP.FOCUS.SYNCMODE'], 18)
+        sets = [line for line in self.fake.received if line.startswith('SET POINTING.SETUP.FOCUS.SYNCMODE')]
+        self.assertEqual(sets, ['SET POINTING.SETUP.FOCUS.SYNCMODE=17', 'SET POINTING.SETUP.FOCUS.SYNCMODE=18'])
+
+    async def test_cancel_operation_does_not_swallow_the_callers_cancellation(self):
+        link = self.connector._link(self.mount)
+        link.start_operation('mount', 'endless', asyncio.sleep(3600))
+
+        async def caller():
+            await link.cancel_operation('mount')
+            await asyncio.sleep(3600)       # reached only if a cancellation of the caller was swallowed
+
+        task = asyncio.create_task(caller())
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1.0)
+
+    async def test_static_limits_are_read_once_pilar_answers(self):
+        link = self.connector._link(self.mount)
+        zd = self.connector.settings.slew_altaz.str('zd_limit')
+        await self.until(lambda: link.cached_limit(zd) is not None, what='ZD limit read by the link')
+        self.assertEqual(link.cached_limit(zd), 85.0)
+
+    async def test_slew_refused_when_the_zd_limit_cannot_be_read(self):
+        """The limit is static: a Pilar which answers but does not give it is a fault (4009), and the slew is not
+        sent unchecked."""
+        zd = self.connector.settings.slew_altaz.str('zd_limit')
+        del self.fake.S[zd]                                         # Pilar answers UNKNOWN
+        with self.assertRaises(TreeOtherError) as ctx:
+            await self.put(self.mount, 'slewtoaltazasync', Azimuth=10.0, Altitude=50.0)
+        self.assertEqual((ctx.exception.code, ctx.exception.severity), (4009, ResponseError.SEVERITY_NORMAL))
+        self.assertNotIn('SET OBJECT.HORIZONTAL.AZ=10', self.fake.received)
+
+    async def test_repeated_device_error_is_logged_once_per_window(self):
+        self.connector.settings.components['telescope'].get['azimuth'].variable = 'TELESCOPE.READY'   # FAILED
+        with self.assertLogs('pilar_connector', level='DEBUG') as logs:
+            for _ in range(4):
+                with self.assertRaises(TreeOtherError):
+                    await self.get(self.mount, 'azimuth')
+        failures = [r for r in logs.records if 'Pilar device error' in r.getMessage()]
+        self.assertEqual([r.levelname for r in failures], ['WARNING'] + ['DEBUG'] * 3)
+
+    async def test_outage_drops_idle_connections(self):
+        await self.get(self.mount, 'azimuth')
+        link = self.link()
+        await self.put(self.mount, 'slewtoaltazasync', Azimuth=190.0, Altitude=50.0)   # opens a general one
+        self.assertGreaterEqual(link.pool.open_connections(), 2)
+        self.fake.freeze(3.0)
+        await self.until(lambda: link.outage, timeout=4.0, what='outage')
+        self.assertLessEqual(link.pool.open_connections(), 1)       # at most the watcher's, being reopened
+
+
 class ShortSnapshotTest(PilarTestCase):
     changes = {'watcher.freeze_snapshot_max_age': 0.4, 'timeouts.greeting': 0.2}
 
@@ -477,9 +546,9 @@ class FocuserTest(PilarTestCase):
         self.assertEqual(await self.get(self.focuser, 'position'), 28050)
 
     async def test_out_of_range(self):
-        with self.assertRaises(AddressError) as ctx:
+        with self.assertRaises(TreeOtherError) as ctx:
             await self.put(self.focuser, 'move', Position=60000)
-        self.assertEqual(ctx.exception.code, 1003)
+        self.assertEqual(ctx.exception.code, 4007)
 
     async def test_move_asked_during_a_slew_waits_for_its_end(self):
         self.fake.vmax, self.fake.acc = 20.0, 40.0
@@ -543,9 +612,9 @@ class RotatorTest(PilarTestCase):
         self.assertEqual(self.fake.S['POINTING.SETUP.DEROTATOR.OFFSET'], 0.0)
 
     async def test_out_of_range_and_missing_derotator(self):
-        with self.assertRaises(AddressError) as ctx:
+        with self.assertRaises(TreeOtherError) as ctx:
             await self.put(self.rotator, 'moveabsolute', Position=300.0)
-        self.assertEqual(ctx.exception.code, 1003)
+        self.assertEqual(ctx.exception.code, 4007)
         other = component('rotator', self.fake.address, device_number=0)
         with self.assertRaises(TreeOtherError) as ctx:
             await self.get(other, 'position')

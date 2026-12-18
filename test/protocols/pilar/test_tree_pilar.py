@@ -1,6 +1,6 @@
-"""TreeIrisObservatory built from the `tree.iris` configuration of obsrv/config.yaml, with the Pilar components
-(mount, its derotator, covers, focuser) pointed at a fake Pilar: requests go client address -> tree -> device ->
-Pilar connector."""
+"""TreeIrisObservatory built from the IRIS configuration of the tests (``test/protocols/iris_tree.py``), with the
+Pilar components (mount, its derotator, covers, focuser) pointed at a fake Pilar: requests go client address ->
+tree -> device -> Pilar connector."""
 import asyncio
 import time
 import unittest
@@ -9,9 +9,9 @@ from obcom.data_colection.address import Address
 from obcom.data_colection.value_call import ValueRequest
 
 from obsrv.protocols.pilar.pilar_connector import PilarConnector
-from obsrv.tree_components.specialized_components.tree_iris import TreeIrisObservatory
 from test.protocols.pilar.fake_pilar import FakePilar
 from test.protocols.pilar.helpers import fast_settings
+from test.protocols.iris_tree import IrisTestTree
 
 
 class TreePilarTest(unittest.IsolatedAsyncioTestCase):
@@ -19,7 +19,7 @@ class TreePilarTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         PilarConnector.close_all()
         self.fake = await FakePilar.start()
-        self.tree = TreeIrisObservatory(component_name='iris-test', observatory_name='iris')
+        self.tree = IrisTestTree(component_name='iris-test', observatory_name='iris')
         observatory = self.tree._observatory
         for name in ('mount', 'covercalibrator', 'focuser'):
             component = observatory.children[name]
@@ -54,7 +54,7 @@ class TreePilarTest(unittest.IsolatedAsyncioTestCase):
         response = await self.request('mount.errorstring')           # tree: put('action', telescope:errorstring)
         self.assertIn('ERR_USV_BatteryAlarm', response.value.v)
         response = await self.request('mount.motorstatus')           # tree: put('commandstring', MotStat)
-        self.assertEqual(response.value.v, 'AZ on, ZD on')
+        self.assertEqual(response.value.v, 'true')
         response = await self.request('mount.ispulseguiding')
         self.assertIs(response.value.v, False)
         response = await self.request('covercalibrator.coverstate')
@@ -79,9 +79,9 @@ class TreePilarTest(unittest.IsolatedAsyncioTestCase):
         response = await self.request('mount.findhome', 'PUT')
         self.assertEqual(response.error.code, 3002)
         response = await self.request('mount.slewtoaltazasync', 'PUT', Azimuth=10.0, Altitude=1.0)
-        self.assertEqual(response.error.code, 1003)
+        self.assertEqual(response.error.code, 4007)
         response = await self.request('mount.derotator.moveabsolute', 'PUT', Position=500.0)
-        self.assertEqual(response.error.code, 1003)
+        self.assertEqual(response.error.code, 4007)
         self.fake.freeze(0.8)
         await asyncio.sleep(0.5)
         response = await self.request('mount.azimuth', timeout=2.0)     # during a freeze: the last value

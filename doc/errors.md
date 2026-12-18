@@ -133,8 +133,8 @@ All connectors live under `obsrv/protocols/`. They inherit a base `Connector` wi
 | Connector | File                                          | Behaviour on unknown method                                                  |
 |-----------|-----------------------------------------------|------------------------------------------------------------------------------|
 | ALPACA    | `obsrv/protocols/alpaca/alpaca_connector.py`  | ALPACA driver returns `0x400 NotImplemented` or `0x40C ActionNotImplemented` → `TreeStructureError(3002, CRITICAL)` with `device_errno`; one WARNING per request (URL + Action/Command) for the life of the server. |
-| Pilar     | `obsrv/protocols/pilar/pilar_connector.py`    | `KeyError` on command-map lookup → `TreeStructureError(3002, CRITICAL)`.     |
-| IRIS-CCD  | `obsrv/protocols/iris_ccd/iris_ccd_connector.py` | Same: `KeyError` → `TreeStructureError(3002, CRITICAL)`. Malformed entries (missing `command` key) also `3002 CRITICAL`. |
+| Pilar     | `obsrv/protocols/pilar/pilar_connector.py`    | Method absent from the mapping of `pilar_config.yml`, or Pilar answers `UNKNOWN` / `INVALID` / `DIMENSION` for its variable → `TreeStructureError(3002, CRITICAL)`. |
+| IRIS-CCD  | `obsrv/protocols/iris_ccd/iris_ccd_connector.py` | Method absent from the handler table → `TreeStructureError(3002, CRITICAL)`. |
 
 For sustained connectivity loss (TCP refused, broken pipe, OS-level socket errors), connectors raise `TreeOtherError(4005, NORMAL)` against the `_TEMPORARY_IO_ERRORS` set so cycle-query subscribers self-recover via the client's `ErrorPolicy.SERVICE` retries when the device returns. For genuine single-poll blips that the connector can absorb internally, `SEVERITY_TEMPORARY` is appropriate — see "TEMPORARY vs NORMAL" above. Connectors must **not** swallow `_TEMPORARY_IO_ERRORS` and return `None`/`{}`: the freezer cannot distinguish that from a successful null read and the operator gets no signal.
 
@@ -142,7 +142,29 @@ For sustained connectivity loss (TCP refused, broken pipe, OS-level socket error
 
 When the connector reached the device fine but the **device/driver itself reported a fault** (ASCOM numeric `AlpacaError`; an IRIS-CCD `RuntimeError` from a non-OKAY reply), raise `TreeOtherError(code=4009, severity=NORMAL, device_errno=<numeric driver code>)` carrying the device's own message. This is distinct from `2002` (TIC failed to build the value) — here TIC worked and is faithfully relaying a device error — and from `4005` (couldn't reach the device at all). The optional `device_errno` rides in kwargs straight through to the client, so consumers read e.g. ASCOM `1035` ("Telescope is not ready, please clear Error") without parsing the message string or reading server logs. The client maps `4009` to a dedicated `OcaboxDeviceError` and (in the planrunner) does **not** auto-retry it — a latched device state needs operator action, not a retry storm.
 
-> Status: ALPACA (numeric `AlpacaError`) and IRIS-CCD (`RuntimeError`) emit `4009`. Pilar's device-reply path (`get` re-raises raw `RuntimeError`; `put` returns a `{"status": "failed"}` dict) is **not yet aligned** — it needs its own cleanup to raise `4009` consistently.
+> Status (2.14.0): all three emit `4009`. ALPACA: numeric `AlpacaError`. IRIS-CCD: an `E<code>` reply of iriscom
+> (`device_errno` = the code). Pilar: a special value `FAILED` / `DENIED` / `NULL`, `COMMAND ERROR`, a telescope that is
+> not ready, a ZD limit it does not give.
+
+### IRIS-CCD and Pilar: how their failures map (2.14.0)
+
+| Situation | Code | Severity |
+|---|---|---|
+| Wrong argument (missing, not a number, out of range) | `4007` | `NORMAL` |
+| Device busy with an operation TIC started (exposure, filter move, park, cover, ...); Pilar `LOCKEDBY` | `4008` | `TEMPORARY` |
+| IRIS-CCD: a long operation timed out, iriscom not answered since (up to `timeouts.unsettled_limit`) | `4008` | `TEMPORARY` |
+| IRIS-CCD: no answer, refusal, socket error; failing at once during `timeouts.unreachable_cooldown`; unsettled past its limit | `4005` | `NORMAL` |
+| IRIS-CCD: detector temperature not received from NATS, or older than `ccdtemperature.max_age` | `4005` | `NORMAL` |
+| Pilar: a freeze (no recent value), a single missed reply, no free pool connection for a moment | `4005` | `TEMPORARY` |
+| Pilar: refused / lost link, outage (no answer for `outage_after`) | `4005` | `NORMAL` |
+| Device said no (see above) | `4009` | `NORMAL` |
+| A reply that cannot be understood | `2002` | `NORMAL` |
+| Protocol or component configuration missing or wrong | `3001` | `CRITICAL` |
+| Any other exception (a fault of TIC) | `2002` | `NORMAL`, logged with its traceback |
+
+Failed requests are logged as bursts per request (`obsrv/protocols/connector_support.py`, as ALPACA): the first in
+full, then one summary per 600 s. Pilar freezes and outages, and iriscom going silent, are logged by the link /
+session when they begin and end, not per request.
 
 ## Client behaviour — `ConditionalCycleQuery`
 

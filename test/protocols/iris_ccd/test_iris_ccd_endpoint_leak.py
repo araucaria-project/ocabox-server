@@ -11,7 +11,7 @@ sockets are required.
 import asyncio
 import unittest
 
-from obsrv.protocols.iris_ccd.iris_ccd_connector import IrisSession, IrisTimeout, ProtocolSettings
+from obsrv.protocols.iris_ccd.iris_ccd_connector import IrisSession, IrisTimeout, IrisUnreachable, ProtocolSettings
 from test.protocols.iris_ccd.fake_iriscom import fast_settings
 
 
@@ -43,9 +43,9 @@ class IrisCcdEndpointLeakTest(unittest.TestCase):
         asyncio.set_event_loop(None)
         self.loop.close()
 
-    def _session(self) -> IrisSession:
+    def _session(self, **timeouts) -> IrisSession:
         async def make():
-            return IrisSession('1.2.3.4', 4980, ProtocolSettings(fast_settings()))
+            return IrisSession('1.2.3.4', 4980, ProtocolSettings(fast_settings(**timeouts)))
         session = self.loop.run_until_complete(make())
 
         async def create_datagram_endpoint(factory, remote_addr=None):
@@ -68,7 +68,7 @@ class IrisCcdEndpointLeakTest(unittest.TestCase):
 
     def test_timeout_closes_socket_no_leak(self):
         """Each unanswered command must close its transport, not just forget it."""
-        session = self._session()
+        session = self._session(unreachable_cooldown=0.0)    # every command really goes out
 
         async def coro():
             for _ in range(10):
@@ -79,6 +79,24 @@ class IrisCcdEndpointLeakTest(unittest.TestCase):
         self.assertIsNone(session._transport)
         self.assertTrue(all(t.close_calls == 1 for t in self.transports))
         self.assertTrue(all(len(t.sent[0]) == 1024 for t in self.transports))
+
+    def test_unanswered_command_makes_the_next_ones_fail_at_once(self):
+        """After a command got no answer, requests fail at once (nothing sent) until the cooldown ends; then
+        iriscom is asked again."""
+        session = self._session(unreachable_cooldown=0.2)
+
+        async def coro():
+            with self.assertRaises(IrisTimeout):
+                await session.command('sync', 0.01)
+            for _ in range(5):
+                with self.assertRaises(IrisUnreachable):
+                    await session.command('sync', 0.01)
+            self.assertEqual(len(self.transports), 1)
+            await asyncio.sleep(0.25)
+            with self.assertRaises(IrisTimeout):
+                await session.command('sync', 0.01)
+            self.assertEqual(len(self.transports), 2)
+        self.loop.run_until_complete(coro())
 
     def test_cancelled_command_closes_socket(self):
         session = self._session()

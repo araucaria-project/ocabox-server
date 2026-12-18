@@ -13,8 +13,9 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from obsrv.protocols.pilar.pilar_exceptions import (PilarBusy, PilarDeviceError, PilarReplyError, PilarTransient,
-                                                    PilarUnavailable, PilarUnsupported)
+from obsrv.protocols.connector_support import FailureLog
+from obsrv.protocols.pilar.pilar_exceptions import (PilarBusy, PilarDeviceError, PilarError, PilarReplyError,
+                                                    PilarTransient, PilarUnavailable, PilarUnsupported)
 from obsrv.protocols.pilar.pilar_settings import PilarSettings
 from obsrv.protocols.pilar.pilar_tpl2 import (Tpl2Busy, Tpl2CommandError, Tpl2Item, Tpl2LinkError, Tpl2Pool,
                                               Tpl2ProtocolError, Tpl2Reply, Tpl2Timeout, format_value)
@@ -91,6 +92,11 @@ class PilarLink:
         self.rotator_targets: Dict[int, float] = {}
         self.focus_target: Optional[float] = None   # [mm] where the last focuser move of the connector ended
         self._retrack_task: Optional[asyncio.Task] = None
+        self._failures = FailureLog(logger)
+        #: values which never change (limits), read once as soon as Pilar answers: a check that needs one (e.g. the
+        #: lowest altitude of a slew) must not depend on Pilar answering at that moment
+        self._static = [s.slew_altaz.str('zd_limit'), s.focuser.str('minimum'), s.focuser.str('maximum')]
+        self._prefetch_task: Optional[asyncio.Task] = None
         self._watch_task = self.loop.create_task(self._watch_loop(), name=f'pilar-watcher-{self.address}')
 
     # ------------------------------------------------------------------ state of the link
@@ -283,6 +289,25 @@ class PilarLink:
             self._limits[var] = await self.read_number(var, fresh=True, watch=False)
         return self._limits[var]
 
+    def _prefetch_static(self) -> None:
+        """Read the static values not known yet, in the background, after a poll Pilar answered."""
+        if self.closed or all(var in self._limits for var in self._static):
+            return
+        if self._prefetch_task is None or self._prefetch_task.done():
+            self._prefetch_task = self.loop.create_task(self._read_static(), name=f'pilar-static-{self.address}')
+
+    async def _read_static(self) -> None:
+        for var in self._static:
+            if var in self._limits:
+                continue
+            try:
+                await self.limit(var)
+            except (PilarError, Tpl2LinkError, Tpl2Busy, Tpl2Timeout, Tpl2ProtocolError, Tpl2CommandError) as e:
+                self._failures.failure(f"reading {var} of Pilar {self.address}",
+                                       f"Pilar {self.address}: {var} not read yet ({type(e).__name__}: {e}); "
+                                       f"asked again after the next poll")
+                return
+
     async def require_ready(self) -> None:
         """Wait for a settled link and check that the telescope is on (4009 when it is not)."""
         await self.wait_settled()
@@ -306,8 +331,10 @@ class PilarLink:
                 self._check_outage()
                 await asyncio.sleep(s.poll_interval)
                 continue
-            except Exception as e:
-                logger.warning(f"Pilar {self.address}: watcher: {type(e).__name__}: {e}")
+            except Exception as e:      # a reply the watcher cannot use, or a fault of TIC
+                self._failures.unexpected(f"the watcher of Pilar {self.address}", e)
+            else:
+                self._prefetch_static()
             self.first_poll.set()
             await asyncio.sleep(max(0.0, started + s.poll_interval - time.monotonic()))
 
@@ -347,8 +374,9 @@ class PilarLink:
         """True when an outage begins now (no answer for ``outage_after``)."""
         if not self.outage and self._unanswered() > self.settings.outage_after:
             self.outage = True
+            dropped = self.pool.drop_idle()     # they may be half-open by now: open fresh ones after the outage
             logger.error(f"Pilar {self.address}: no answer for {self.settings.outage_after:g} s, outage; "
-                         f"tracking will not be resumed")
+                         f"tracking will not be resumed ({dropped} idle connection(s) closed)")
             self.tracking_wanted = False
             return True
         return False
@@ -516,13 +544,12 @@ class PilarLink:
         return op
 
     async def cancel_operation(self, key: str) -> None:
+        """Cancel the operation ``key`` and wait for its end. Its own outcome is reported by its done callback; a
+        cancellation of the caller is not swallowed."""
         op = self.operation_active(key)
         if op is not None:
             op.task.cancel()
-            try:
-                await op.task
-            except BaseException:
-                pass
+            await asyncio.wait({op.task})
 
     # ------------------------------------------------------------------ derotator restore
 
@@ -549,15 +576,13 @@ class PilarLink:
             await asyncio.wait(tasks, timeout=self.settings.command_timeout * 2)
         watcher = self._watch_task
         self.close()
-        try:
-            await asyncio.wait({watcher}, timeout=self.settings.command_timeout)
-        except Exception:
-            pass
+        await asyncio.wait({watcher}, timeout=self.settings.command_timeout)
         await self.pool.aclose()
 
     def close(self) -> None:
         self.closed = True
-        tasks = [op.task for op in self.operations.values()] + [self._retrack_task, self._watch_task]
+        tasks = [op.task for op in self.operations.values()] + [self._retrack_task, self._prefetch_task,
+                                                                 self._watch_task]
         for task in tasks:
             if task is not None and not task.done():
                 try:

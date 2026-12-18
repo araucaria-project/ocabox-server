@@ -7,7 +7,7 @@ from typing import Any
 
 import confuse
 
-from obsrv.protocols.iris_ccd.iris_ccd_exceptions import IrisConfigError
+from obsrv.protocols.iris_ccd.iris_ccd_exceptions import IrisConfigError, IrisRequestError
 
 logger = logging.getLogger('iris_ccd_connector')     # one logger for the whole IRIS CCD connector
 
@@ -45,7 +45,8 @@ class ProtocolSettings:
             self.packet_size = int(_path(cfg, 'transport.packet_size'))
             self.encoding = str(_path(cfg, 'transport.encoding'))
             self.timeouts = {k: float(_path(cfg, f'timeouts.{k}')) for k in
-                             ('command', 'filter_move', 'filter_rehome', 'exposure_overhead', 'exposure_margin')}
+                             ('command', 'filter_move', 'filter_rehome', 'exposure_overhead', 'exposure_margin',
+                              'unreachable_cooldown', 'unsettled_limit')}
             self.commands = {k: str(_path(cfg, f'commands.{k}')) for k in
                              ('sync', 'exposure_time', 'expose', 'clear', 'xfer', 'filter', 'filter_rehome')}
             self.forbidden = {str(c).lower() for c in _path(cfg, 'commands.forbidden')}
@@ -79,11 +80,14 @@ class ProtocolSettings:
         for name in ('binx', 'biny', 'startx', 'starty'):
             if name not in self.camera_fixed:
                 raise IrisConfigError(f"{CONFIG_PATH}: missing key 'camera.fixed.{name}'")
+        if self.first_slot <= self.unknown_position <= self.last_slot:
+            raise IrisConfigError(f"{CONFIG_PATH}: filterwheel.unknown_position {self.unknown_position} is a slot "
+                                  f"({self.first_slot}..{self.last_slot}): an unknown position would read as a filter")
 
     def encode(self, command: str) -> bytes:
         data = command.encode(self.encoding)
         if len(data) >= self.packet_size:
-            raise ValueError(f"command longer than {self.packet_size - 1} bytes")
+            raise IrisRequestError(f"command {command!r} longer than {self.packet_size - 1} bytes")
         return data.ljust(self.packet_size, b'\0')
 
     def decode(self, data: bytes) -> str:

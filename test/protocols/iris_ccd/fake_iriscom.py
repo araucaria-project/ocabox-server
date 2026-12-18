@@ -16,7 +16,8 @@ def fast_settings(**timeouts) -> dict:
     """Protocol settings of iris_ccd_config.yml with timeouts short enough for tests."""
     cfg = copy.deepcopy(load_protocol_config())
     cfg['timeouts'].update({'command': 1.0, 'filter_move': 2.0, 'filter_rehome': 2.0,
-                            'exposure_overhead': 0.2, 'exposure_margin': 1.0})
+                            'exposure_overhead': 0.2, 'exposure_margin': 1.0,
+                            'unreachable_cooldown': 0.3, 'unsettled_limit': 1.0})
     cfg['timeouts'].update(timeouts)
     cfg['nats'].update({'first_value_wait': 0.2, 'resubscribe_interval': 0.0})
     return cfg

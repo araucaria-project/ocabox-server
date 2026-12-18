@@ -9,17 +9,12 @@ from aiohttp.resolver import DefaultResolver
 from obcom.data_colection.address import AddressError
 from obcom.data_colection.coded_error import TreeOtherError, TreeStructureError
 from obcom.data_colection.value import TreeValueError
-from serverish.base.burst_log import BurstLog
 
 from obsrv.protocols.alpaca.alpaca_exceptions import AlpacaError, AlpacaHttpError, RequestConnectionError, \
     AlpacaHttp400Error, AlpacaHttp500Error, AlpacaContentTypeError
+from obsrv.protocols.connector_support import FailureLog
 
 logger = logging.getLogger(__name__.rsplit('.')[-1])
-
-#: A request failing over and over is logged once in full, then summed up once per window (the repeats go to
-#: DEBUG): a dead endpoint polled every few seconds must not flood the journal.
-_LOG_BURST_WINDOW = 600.0  # s
-
 
 #: ALPACA device types the server scan probes (``/<type>/<n>/description`` etc.): the ASCOM interfaces TIC
 #: drives. Not the tree's kinds — tertiary, mirror cell and flat screen have no ALPACA device of their own.
@@ -87,7 +82,7 @@ class AlpacaConnector(Connector):
         # Guards lazy creation of the shared session so concurrent first requests
         # don't each spin up their own. Bound to the running loop on first await.
         self._session_lock = asyncio.Lock()
-        self._burst_log = BurstLog(logger, window=_LOG_BURST_WINDOW)
+        self._failures = FailureLog(logger)
         self._not_implemented_seen: set[str] = set()  # requests already reported as not implemented
         logger.info('Alpaca connector created, ClientId=%d', self.client_id)
         super().__init__(**kwargs)
@@ -318,7 +313,7 @@ class AlpacaConnector(Connector):
         """Map the exception of an ALPACA request to its coded tree error, logging the failure once.
 
         Failures are logged as bursts per request (``address`` and ``verb``): a request failing on every poll
-        writes one line in full, then one summary per :data:`_LOG_BURST_WINDOW`.
+        writes one line in full, then one summary per :data:`~obsrv.protocols.connector_support.LOG_BURST_WINDOW`.
 
         :param exception: what the request raised
         :param address: URL of the request
@@ -382,8 +377,8 @@ class AlpacaConnector(Connector):
             raise TreeValueError(address=None, code=2002, message=str(e))
 
     def _log_failure(self, request: str, message: str) -> None:
-        """A failed request, logged as one burst per request (:class:`serverish.base.burst_log.BurstLog`)."""
-        self._burst_log.warning(f"Failures of {request}", message)
+        """A failed request, logged as one burst per request (:class:`FailureLog`)."""
+        self._failures.failure(request, message)
 
     def _log_not_implemented(self, request: str, error: AlpacaError) -> None:
         """A request its driver does not implement: one WARNING per request for the life of the server.

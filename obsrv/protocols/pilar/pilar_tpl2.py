@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import socket
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -196,6 +197,30 @@ class _Pending:
         self.since = time.monotonic()
 
 
+#: TCP keepalive of the connections: an idle connection whose peer vanished (host restarted, network cut) is found
+#: dead by the kernel after about ``_KEEPALIVE_IDLE + _KEEPALIVE_COUNT * _KEEPALIVE_INTERVAL`` s, instead of when the
+#: next command waits for a reply in vain.
+_KEEPALIVE_IDLE = 30      # s without traffic before the first probe
+_KEEPALIVE_INTERVAL = 10  # s between probes
+_KEEPALIVE_COUNT = 3      # unanswered probes before the connection is dropped
+
+
+def _enable_keepalive(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info('socket')
+    if sock is None:
+        return
+    idle = getattr(socket, 'TCP_KEEPIDLE', None) or getattr(socket, 'TCP_KEEPALIVE', None)   # Linux / macOS
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in ((idle, _KEEPALIVE_IDLE),
+                              (getattr(socket, 'TCP_KEEPINTVL', None), _KEEPALIVE_INTERVAL),
+                              (getattr(socket, 'TCP_KEEPCNT', None), _KEEPALIVE_COUNT)):
+            if option is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+    except OSError as e:     # not fatal: the stalled-connection limit still catches a dead peer, only later
+        logger.debug(f"TCP keepalive not set: {e}")
+
+
 class Tpl2Connection:
     """One TCP connection to a TPL2 server. A reader task matches reply lines to commands by id, so a late reply
     (e.g. after a Pilar freeze) never mixes with the next command."""
@@ -228,6 +253,7 @@ class Tpl2Connection:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=connect_timeout)
         except (OSError, asyncio.TimeoutError) as e:
             raise Tpl2LinkError(f"cannot connect to {host}:{port}: {e or type(e).__name__}") from e
+        _enable_keepalive(writer)
         try:
             greeting = await cls._read_greeting(reader, encoding, greeting_timeout)
         except BaseException:
@@ -477,6 +503,7 @@ class Tpl2Pool:
         self._stalled_limit = stalled_limit
         self._on_event = on_event
         self._cond = asyncio.Condition()
+        self._notifications: set = set()        # tasks of _settled, kept until done
         self._down_until = 0.0
         self._outage = False
         self.closed = False
@@ -578,7 +605,9 @@ class Tpl2Pool:
     def _settled(self, _conn: Tpl2Connection) -> None:
         # a late reply arrived or a connection closed: a slot may be free
         if not self.closed:
-            asyncio.get_running_loop().create_task(self._notify())
+            task = asyncio.get_running_loop().create_task(self._notify())
+            self._notifications.add(task)
+            task.add_done_callback(self._notifications.discard)
 
     async def _connect(self, name: str) -> Tpl2Connection:
         if self.down:
@@ -606,6 +635,17 @@ class Tpl2Pool:
             logger.info(f"Pilar {self.address}: connection {name} open ({conn.greeting})")
         self._outage = False
         return conn
+
+    def drop_idle(self) -> int:
+        """Close every connection no command uses (an outage begins: they may be half-open); the next lease opens
+        a new one. Returns how many were closed."""
+        dropped = 0
+        for slot in self._slots:
+            if slot.conn is not None and not slot.leased:
+                slot.conn.close()
+                slot.conn = None
+                dropped += 1
+        return dropped
 
     def close(self) -> None:
         self.closed = True

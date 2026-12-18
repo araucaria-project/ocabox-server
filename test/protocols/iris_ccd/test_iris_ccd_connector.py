@@ -3,12 +3,13 @@ import asyncio
 import time
 import unittest
 
-from obcom.data_colection.address import AddressError
 from obcom.data_colection.coded_error import TreeOtherError, TreeStructureError
 from obcom.data_colection.response_error import ResponseError
+from obcom.data_colection.value import TreeValueError
 
-from obsrv.protocols.iris_ccd.iris_ccd_connector import (IrisCcdConnector, IrisProtocolError, ProtocolSettings,
-                                                         parse_reply, split_reply)
+from obsrv.protocols.iris_ccd.iris_ccd_connector import (IrisCcdConnector, IrisConfigError, IrisProtocolError,
+                                                         IrisRequestError, ProtocolSettings, parse_reply,
+                                                         split_reply)
 from test.protocols.iris_ccd.fake_iriscom import (FakeIriscom, StubComponent, camera_options, fast_settings,
                                                   filterwheel_options)
 
@@ -164,9 +165,28 @@ class CameraTest(IrisTestCase):
         self.fake.go_overhead = 0.5
         await self.assertCoded(connector.put(self.camera, 'startexposure', Duration=0.1), TreeOtherError, 4005)
         self.assertEqual(await connector.get(self.camera, 'camerastate'), 5)
-        # iriscom ends the exposure on its own; the late reply is not taken for the answer to `sync`
+        # iriscom may still be exposing: nothing is sent to it, the session is busy until it answers `sync`
+        await self.assertCoded(connector.get(self.camera, 'connected'), TreeOtherError, 4008)
+        await self.assertCoded(connector.put(self.wheel, 'position', Position=8), TreeOtherError, 4008)
+        self.assertEqual(self.fake.received, ['et 0.1', 'go'])
+        deadline = time.monotonic() + 3.0
+        while IrisCcdConnector._sessions[self.fake.address].settling:
+            self.assertLess(time.monotonic(), deadline, "the session did not settle")
+            await asyncio.sleep(0.05)
+        # iriscom ended the exposure on its own; the late reply is not taken for the answer to `sync`
         self.assertTrue(await connector.get(self.camera, 'connected'))
-        self.assertEqual(self.fake.received, ['et 0.1', 'go', 'sync'])
+        self.assertEqual(self.fake.received[:3], ['et 0.1', 'go', 'sync'])
+
+    async def test_no_answer_after_a_timed_out_operation_becomes_unreachable(self):
+        """A session that stays unsettled past ``unsettled_limit`` answers 4005 NORMAL, not 4008 forever."""
+        connector = IrisCcdConnector(settings=fast_settings(exposure_overhead=0.0, exposure_margin=0.2,
+                                                            unsettled_limit=0.3))
+        self.fake.go_overhead = 5.0
+        await self.assertCoded(connector.put(self.camera, 'startexposure', Duration=0.1), TreeOtherError, 4005)
+        await self.assertCoded(connector.get(self.camera, 'connected'), TreeOtherError, 4008)
+        await asyncio.sleep(0.4)
+        error = await self.assertCoded(connector.get(self.camera, 'connected'), TreeOtherError, 4005)
+        self.assertEqual(error.severity, ResponseError.SEVERITY_NORMAL)
 
     async def test_light_false_is_taken_with_a_warning(self):
         with self.assertLogs('iris_ccd_connector', level='WARNING') as logs:
@@ -175,15 +195,15 @@ class CameraTest(IrisTestCase):
         self.assertFalse((await self.camera_connector.get(self.camera, 'lastimage'))['light'])
 
     async def test_exposure_parameters(self):
-        await self.assertCoded(self.camera_connector.put(self.camera, 'startexposure'), AddressError, 1003)
+        await self.assertCoded(self.camera_connector.put(self.camera, 'startexposure'), TreeOtherError, 4007)
         await self.assertCoded(self.camera_connector.put(self.camera, 'startexposure', Duration='long'),
-                               AddressError, 1003)
+                               TreeOtherError, 4007)
         await self.assertCoded(self.camera_connector.put(self.camera, 'startexposure', Duration=-1),
-                               AddressError, 1003)
+                               TreeOtherError, 4007)
         await self.assertCoded(self.camera_connector.put(self.camera, 'startexposure', Duration=7200),
-                               AddressError, 1003)
+                               TreeOtherError, 4007)
         await self.assertCoded(self.camera_connector.put(self.camera, 'startexposure', Duration=1, Light='maybe'),
-                               AddressError, 1003)
+                               TreeOtherError, 4007)
         self.assertEqual(self.fake.received, [])
 
     async def test_frame(self):
@@ -196,8 +216,8 @@ class CameraTest(IrisTestCase):
         self.assertIsNone(await c.put(cam, 'binx', BinX=1))
         self.assertIsNone(await c.put(cam, 'numy', NumY=1024))
         self.assertIsNone(await c.put(cam, 'startx', StartX=0))
-        await self.assertCoded(c.put(cam, 'binx', BinX=2), AddressError, 1003)
-        await self.assertCoded(c.put(cam, 'numx', NumX=512), AddressError, 1003)
+        await self.assertCoded(c.put(cam, 'binx', BinX=2), TreeOtherError, 4007)
+        await self.assertCoded(c.put(cam, 'numx', NumX=512), TreeOtherError, 4007)
         self.assertEqual(self.fake.received, [])
 
     async def test_not_implemented(self):
@@ -214,7 +234,7 @@ class CameraTest(IrisTestCase):
                          {'host': 'aux', 'port': 5000})
         self.assertEqual(await self.camera_connector.put(self.camera, 'xfer', Host='-'),
                          {'host': None, 'port': 5000})
-        await self.assertCoded(self.camera_connector.put(self.camera, 'xfer', Host='a b'), AddressError, 1003)
+        await self.assertCoded(self.camera_connector.put(self.camera, 'xfer', Host='a b'), TreeOtherError, 4007)
         self.assertEqual(self.fake.received, ['clear', 'xfer', 'xfer aux 5000', 'xfer -'])
 
 
@@ -275,7 +295,7 @@ class FilterWheelTest(IrisTestCase):
     async def test_slot_without_filter(self):
         for position in (1, 9, 0, 'X', 2.5, True):
             await self.assertCoded(self.wheel_connector.put(self.wheel, 'position', Position=position),
-                                   AddressError, 1003)
+                                   TreeOtherError, 4007)
         self.assertEqual(self.fake.received, [])
 
     async def test_move_timeout_leaves_position_unknown(self):
@@ -309,14 +329,14 @@ class TransportTest(IrisTestCase):
     async def test_forbidden_commands_are_never_sent(self):
         session = self.camera_connector._session(self.camera)
         for command in ('quit', 'q', 'QUI', 'dl', 'd', 'sync\nquit', ''):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(IrisConfigError):
                 await session.command(command, 1.0)
         self.assertEqual(self.fake.received, [])
 
     async def test_packet_size(self):
         settings = ProtocolSettings(fast_settings())
         self.assertEqual(len(settings.encode('sync')), 1024)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(IrisRequestError):
             settings.encode('x' * 1024)
 
     async def test_reply_to_another_command_is_dropped(self):
@@ -333,6 +353,25 @@ class TransportTest(IrisTestCase):
         camera = StubComponent('camera', camera_options(address))
         error = await self.assertCoded(self.camera_connector.get(camera, 'connected'), TreeOtherError, 4005)
         self.assertEqual(error.severity, ResponseError.SEVERITY_NORMAL)
+
+    async def test_repeated_failure_is_logged_once_per_window(self):
+        """A request failing on every poll writes one WARNING, the repeats go to DEBUG (BurstLog)."""
+        self.fake.electronics_ok = False
+        with self.assertLogs('iris_ccd_connector', level='DEBUG') as logs:
+            for _ in range(4):
+                await self.assertCoded(self.camera_connector.put(self.camera, 'connected', Connected=True),
+                                       TreeOtherError, 4009)
+        failures = [r for r in logs.records if 'device error' in r.getMessage()]
+        self.assertEqual([r.levelname for r in failures], ['WARNING'] + ['DEBUG'] * 3)
+
+    async def test_unexpected_error_is_2002_with_its_traceback_logged(self):
+        """A fault of TIC in a handler is not taken for a wrong argument: 2002, logged with the traceback."""
+        async def broken(component, data):
+            raise KeyError('bug')
+        self.camera_connector._get_handlers['camera']['xfer'] = broken
+        with self.assertLogs('iris_ccd_connector', level='WARNING') as logs:
+            await self.assertCoded(self.camera_connector.get(self.camera, 'xfer'), TreeValueError, 2002)
+        self.assertIn('Traceback', logs.output[0])
 
     async def test_missing_address(self):
         camera = StubComponent('camera', camera_options(None))
